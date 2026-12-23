@@ -15,13 +15,8 @@ class RecordStore(private val ctx: Context) {
 
     private val dir: File = ctx.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: ctx.filesDir
     val csvFile: File = File(dir, "铭牌记录.csv")
-    /** 固定导出位置（公共文档目录），每次自动更新 */
-    val autoXlsxFile: File by lazy {
-        val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS) ?: dir
-        val out = File(base, "LabelScan")
-        if (!out.exists()) out.mkdirs()
-        File(out, "铭牌记录.xlsx")
-    }
+    /** 自动保存的 xlsx：写 App 专属外部目录，无需任何权限 */
+    val autoXlsxFile: File = File(dir, "铭牌记录.xlsx")
 
     private val rows = ArrayList<Row>()
 
@@ -43,10 +38,7 @@ class RecordStore(private val ctx: Context) {
         rewrite()
     }
 
-    /** 删除指定行（用于撤回某一条） */
     fun deleteAt(index: Int) { if (index in rows.indices) { rows.removeAt(index); rewrite() } }
-
-    /** 修改指定行（用于识别后手动编辑） */
     fun setAt(index: Int, row: Row) { if (index in rows.indices) { rows[index] = row; rewrite() } }
 
     fun deleteLast() { if (rows.isEmpty()) return; rows.removeAt(rows.size - 1); rewrite() }
@@ -63,12 +55,10 @@ class RecordStore(private val ctx: Context) {
     fun csvText(): String { val sb = StringBuilder("\uFEFF型号,产品编号,时间,来源\n"); rows.forEach { sb.append(it.model).append(',').append(it.serial).append(',').append(it.time).append(',').append(it.image).append('\n') }; return sb.toString() }
 
     fun writeXlsx(target: java.io.OutputStream) {
-        // 4 列：型号、产品编号、时间、来源
         XlsxWriter.write4(target, listOf("型号", "产品编号", "时间", "来源"),
             rows.map { listOf(it.model, it.serial, it.time, it.image) })
     }
 
-    /** 自动保存到公共 Documents/LabelScan/铭牌记录.xlsx，无需用户点导出 */
     fun autoSaveXlsx(): Boolean {
         return try {
             autoXlsxFile.parentFile?.mkdirs()
