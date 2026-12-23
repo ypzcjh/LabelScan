@@ -5,13 +5,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
-import kotlin.math.coerceAtLeast
 import kotlin.math.max
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class TemplateFontOcr {
-
     companion object {
         private const val GW = 20
         private const val GH = 32
