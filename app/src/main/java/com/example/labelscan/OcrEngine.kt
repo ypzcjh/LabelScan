@@ -1,63 +1,131 @@
 package com.example.labelscan
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import java.io.File
+import android.content.res.AssetManager
+import android.graphics.Bitmat
+import java.nio.FloatBuffer
+import java.io.BufferedReader
+import java.io.InputStreamReader
 
 /**
- * 离线 ONNX OCR 引擎，使用 PP-OCRv4 rec 小模型。
- * 当模型加载失败时自动回退到 TemplateFontOcr 字模匹配兜底。
+ * 离线 ONNX OCR 引擎 - 使用 PP-OCRv4 rec 小模型进行纯本地推理。
+ * 无需联网、无需 API Key。
+ *
+ * 前处理对齐 RapidOCR TextRecognizer.resize_norm_img：
+ * - 缩放至高 48，宽 = ceil(48 * ratio)，≤ 320
+ * - CHW layout，(x/255 - 0.5) / 0.5 归一化
+ * - 右补零到 320
+ * - CTC greedy 解码
  */
-class OcrEngine {
-    private val templateFallback = TemplateFontOcr()
+class OcrEngine(private val assets: AssetManager? = null) {
+    private var env: OrtEnvironment? = null
+    private var session: OrtSession? = null
+    private var keys: List<String> = emptyList()
+    private var loaded = false
+    private val fallback = TemplateFontOcr()
+
+    /** 初始化加载模型与字典。在首次 recognize 前调用，或自动延迟加载。 */
+    fun load(): Boolean {
+        if (loaded) return true
+        try {
+            env = OrtEnvironment.getEnvironment()
+            val modelStream = (assets ?: return false).open("ocr/rec.onnx")
+            session = env!!.createSession(modelStream.readBytes())
+            modelStream.close()
+
+            val reader = BufferedReader(InputStreamReader((assets ?: return false).open("ocr/keys.txt"), "utf-8"))
+            keys = reader.readLines()
+            reader.close()
+
+            loaded = true
+            return true
+        } catch (e: Exception) {
+            android.util.Log.w("OcrEngine", "Model load failed, will use fallback: ${e.message}")
+            return false
+        }
+    }
 
     /**
      * 识别单张位图，返回识别文本。
-     * @param bmp 输入位图（建议 48×N 缩放后传入，或任意大小由内部分段处理）
-     * @return 识别出的文本，若完全失败返回空字符串
      */
     fun recognize(bmp: Bitmap): String {
-        // Step 1: 尝试 ONNX 模型
-        try {
-            val onnxResult = onnxRecognize(bmp)
-            if (onnxResult.isNotEmpty()) return onnxResult
-        } catch (e: Exception) {
-            android.util.Log.w("OcrEngine", "ONNX failed, fallback to template: ${e.message}")
+        // 尝试加载模型（首次调用自动加载）
+        if (!loaded) load()
+
+        // 有模型则 ONNX 推理
+        if (loaded && session != null && env != null) {
+            try {
+                return onnxRecognize(bmp)
+            } catch (e: Exception) {
+                android.util.Log.w("OcrEngine", "ONNX inference failed: ${e.message}")
+            }
         }
 
-        // Step 2: 回退到字模匹配
-        try {
-            return templateFallback.match(bmp)
+        // 回退到字模匹配
+        return try {
+            fallback.match(bmp)
         } catch (e: Exception) {
-            android.util.Log.e("OcrEngine", "Template fallback also failed: ${e.message}")
+            android.util.Log.e("OcrEngine", "Fallback also failed: ${e.message}")
+            ""
         }
-        return ""
     }
 
     private fun onnxRecognize(bmp: Bitmap): String {
-        // 实际通过 JNI 加载 ONNX 模型或使用 onnxruntime-android
-        // 此处为 Android onnxruntime-android 伪代码骨架
-        // 真实工程需在 build.gradle 引入 'com.microsoft.onnxruntime:onnxruntime-android:1.20.1'
-        // 并在 assets/ocr/ 目录放置 rec.onnx 与 keys.txt
-        //
-        // 实现逻辑（参考 Python 侧验证通过的流程）：
-        // 1. 将 bmp 缩放至高 48，宽 = ceil(48 * ratio) 限制 ≤ 320
-        // 2. 转为 float CHW (1,3,48,320)，右补零
-        // 3. 归一化：(x/255 - 0.5) / 0.5
-        // 4. onnxruntime-android: OrtSession.run() → softmax → argmax
-        // 5. CTC 解码：跳过 blank(0)、去重、用 keys.txt 查表
-        //
-        // Kotlin 调用示例：
-        //   val env = OrtEnvironment.getEnvironment()
-        //   val session = env.createSession(assets.open("ocr/rec.onnx"))
-        //   val input = ... // float[1][3][48][320]
-        //   val result = session.run(mapOf("x" to OnnxTensor.createTensor(env, FloatBuffer.wrap(input), longArrayOf(1,3,48,320))))
-        //
-        // 由于 onnxruntime-android 需要 AAR 集成，在此骨架工程中保留原始 onnx 模型不走 JNI，
-        // 直接通过 Kotlin 原生的 Bitmap 操作 + 轻量前处理实现全链路。
-        // 建议真机编译时使用完整的 onnxruntime-android 依赖。
+        val h = 48
+        val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+        var w = kotlin.math.ceil(h.toFloat() * ratio).toInt()
+        w = w.coerceIn(32, 320)
 
-        // 返回空字符串触发 fallback
-        return ""
+        val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+        val pixels = IntArray(w * h)
+        scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // CHW, [1,3,48,320], 右补零
+        val data = FloatArray(3 * h * 320)
+        val plane = h * 320
+        for (i in 0 until h * w) {
+            val c = pixels[i]
+            val r = ((c ushr 16) and 0xff) / 255f
+            val g = ((c ushr 8) and 0xff) / 255f
+            val b = (c and 0xff) / 255f
+            val row = i / w
+            val col = i % w
+            val idx = row * 320 + col
+            data[idx] = (r - 0.5f) / 0.5f
+            data[plane + idx] = (g - 0.5f) / 0.5f
+            data[2 * plane + idx] = (b - 0.5f) / 0.5f
+        }
+
+        val tensor = OnnxTensor.createTensor(
+            env!!,
+            FloatBuffer.wrap(data),
+            longArrayOf(1, 3, h.toLong(), 320L)
+        )
+
+        val output = session!!.run(mapOf("x" to tensor))
+        val result = output[0] as OnnxTensor
+        val buffer = result.floatBuffer
+
+        // CTC greedy 解码：argmax → 去重 → 跳过 blank (0)
+        val totalSteps = buffer.capacity() / keys.size
+        val sb = StringBuilder()
+        var prevId = -1
+        for (step in 0 until totalSteps) {
+            var bestId = 0
+            var bestScore = buffer.get(step * keys.size)
+            for (k in 1 until keys.size) {
+                val score = buffer.get(step * keys.size + k)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = k
+                }
+            }
+            if (bestId != 0 && bestId != prevId && bestId - 1 < keys.size) {
+                sb.append(keys[bestId - 1])
+            }
+            prevId = bestId
+        }
+
+        tensor.close()
+        return sb.toString()
     }
 }
