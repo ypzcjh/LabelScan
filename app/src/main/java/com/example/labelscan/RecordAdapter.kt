@@ -6,9 +6,6 @@ import android.view.ViewGroup
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 
-/**
- * 记录列表适配器
- */
 class RecordAdapter(private val records: List<Pair<String, String>>) : RecyclerView.Adapter<RecordAdapter.ViewHolder>() {
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
