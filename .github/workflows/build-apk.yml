@@ -8,6 +8,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
 
@@ -17,27 +20,26 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Install Android SDK
-        uses: malinskiy/action-android@v0.3.12
-        with:
-          cmdline-tools-version: "11076708"
-          ndk: "27.0.12077973"
+      - name: Accept Android licenses
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+          echo "SDK ready at $ANDROID_HOME"
+          ls $ANDROID_HOME/platforms/ || echo "no platforms"
 
       - name: Download OCR model
         run: |
           chmod +x download_models.sh
           ./download_models.sh
 
-      - name: Generate Gradle Wrapper
+      - name: Generate Gradle wrapper
         run: |
-          which gradle 2>/dev/null && gradle wrapper --gradle-version=8.9 || true
-          ls -la gradlew 2>/dev/null || (echo "no gradlew"; ls gradle/wrapper/)
+          cd app && gradle wrapper --gradle-version=8.9 2>/dev/null; cd ..
+          ls -la gradlew 2>/dev/null && chmod +x gradlew || echo "need gradlew manually"
 
       - name: Build Debug APK
         run: |
-          chmod +x gradlew 2>/dev/null || true
-          ./gradlew assembleDebug --no-daemon --stacktrace || \
-          gradle assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 || exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
