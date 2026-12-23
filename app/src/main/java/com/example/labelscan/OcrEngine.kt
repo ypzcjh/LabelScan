@@ -1,7 +1,7 @@
 package com.example.labelscan
 
 import android.content.res.AssetManager
-import android.graphics.Bitmat
+import android.graphics.Bitmap
 import java.nio.FloatBuffer
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -48,10 +48,7 @@ class OcrEngine(private val assets: AssetManager? = null) {
      * 识别单张位图，返回识别文本。
      */
     fun recognize(bmp: Bitmap): String {
-        // 尝试加载模型（首次调用自动加载）
         if (!loaded) load()
-
-        // 有模型则 ONNX 推理
         if (loaded && session != null && env != null) {
             try {
                 return onnxRecognize(bmp)
@@ -59,8 +56,6 @@ class OcrEngine(private val assets: AssetManager? = null) {
                 android.util.Log.w("OcrEngine", "ONNX inference failed: ${e.message}")
             }
         }
-
-        // 回退到字模匹配
         return try {
             fallback.match(bmp)
         } catch (e: Exception) {
@@ -79,7 +74,6 @@ class OcrEngine(private val assets: AssetManager? = null) {
         val pixels = IntArray(w * h)
         scaled.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // CHW, [1,3,48,320], 右补零
         val data = FloatArray(3 * h * 320)
         val plane = h * 320
         for (i in 0 until h * w) {
@@ -105,7 +99,6 @@ class OcrEngine(private val assets: AssetManager? = null) {
         val result = output[0] as OnnxTensor
         val buffer = result.floatBuffer
 
-        // CTC greedy 解码：argmax → 去重 → 跳过 blank (0)
         val totalSteps = buffer.capacity() / keys.size
         val sb = StringBuilder()
         var prevId = -1
