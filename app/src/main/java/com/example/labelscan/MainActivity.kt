@@ -28,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -87,10 +88,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 框内自动识别：稳定计时
+    // 自动模式：开关（是否启用自动拍照）+ 运行状态（启动/停止）
+    private var autoModeSwitch: Switch? = null
+    private var autoRunButton: Button? = null
+    private val autoModeEnabled = AtomicBoolean(false)
+    private val autoRunning = AtomicBoolean(false)
     private var stableFrames = 0
     private var lastAutoCaptureAt = 0L
-    private val autoCaptureEnabled = AtomicBoolean(true)
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startCamera() else status("需要相机权限才能拍照；仍可从相册导入图片")
@@ -164,6 +168,49 @@ class MainActivity : AppCompatActivity() {
         zoomButton("-", -0.5f)
         previewBox.addView(zoomBar)
         root.addView(previewBox)
+
+        // ===== 顶部自动模式条 =====
+        val autoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setBackgroundColor(Color.parseColor("#1E4E8C"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        autoRow.addView(TextView(this).apply {
+            text = "自动模式"; setTextColor(Color.WHITE); textSize = 15f
+        })
+        autoModeSwitch = Switch(this).apply {
+            isChecked = false
+            setOnCheckedChangeListener { _, checked ->
+                autoModeEnabled.set(checked)
+                if (checked) {
+                    // 打开自动模式即默认启动
+                    autoRunning.set(true)
+                    updateAutoButton()
+                    status("自动模式已开启，检测到铭牌将自动拍照")
+                } else {
+                    autoRunning.set(false)
+                    stableFrames = 0
+                    updateAutoButton()
+                    status("自动模式已关闭，请用圆形按钮手动拍照")
+                }
+            }
+        }
+        autoRow.addView(autoModeSwitch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        autoRunButton = Button(this).apply {
+            text = "启动"; isAllCaps = false; textSize = 13f
+            setOnClickListener {
+                if (!autoModeEnabled.get()) { toast("请先打开「自动模式」开关"); return@setOnClickListener }
+                val now = !autoRunning.get()
+                autoRunning.set(now)
+                if (now) stableFrames = 0
+                updateAutoButton()
+                status(if (now) "自动拍照已启动" else "自动拍照已停止")
+            }
+        }
+        autoRow.addView(autoRunButton)
+        root.addView(autoRow)
 
         overlayImage = ImageView(this).apply {
             setBackgroundColor(Color.parseColor("#1A1A1A")); scaleType = ImageView.ScaleType.FIT_CENTER
@@ -249,6 +296,10 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera() else requestCamera.launch(Manifest.permission.CAMERA)
     }
 
+    private fun updateAutoButton() {
+        autoRunButton?.text = if (autoRunning.get()) "停止" else "启动"
+    }
+
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
@@ -259,7 +310,6 @@ class MainActivity : AppCompatActivity() {
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
                     .build()
-                // 实时帧分析（低分辨率）用于动态锁定与自动识别
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
@@ -269,7 +319,6 @@ class MainActivity : AppCompatActivity() {
                 val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis)
                 cameraControl = cam.cameraControl
                 zoomState = cam.cameraInfo.zoomState.value
-                // 恢复上次保存的变焦
                 val saved = getSharedPreferences("labelscan", MODE_PRIVATE).getFloat("zoom_ratio", 1f)
                 val zs = zoomState
                 if (zs != null) {
@@ -288,23 +337,23 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    /** 实时帧分析：检测铭牌区域 → 更新框位置 → 稳定则自动拍照 */
+    /** 实时帧分析：检测铭牌区域 → 更新框 → 稳定则自动拍照（仅自动模式启动时） */
     private fun analyzeFrame(proxy: ImageProxy) {
         try {
             val box = PlateTracker.detect(proxy)
             if (box != null) {
-                // ImageAnalysis 默认旋转 90°（竖屏），需要映射
                 val rot = proxy.imageInfo.rotationDegrees
                 val mapped = PlateTracker.rotateToPortrait(box, rot)
                 val rect = RectF(mapped.left, mapped.top, mapped.right, mapped.bottom)
                 mainHandler.post { guideView.setLockedBox(rect) }
-                // 稳定计数
-                stableFrames++
-                val now = System.currentTimeMillis()
-                if (stableFrames >= 15 && now - lastAutoCaptureAt > 4000 && !busy && autoCaptureEnabled.get()) {
-                    lastAutoCaptureAt = now
-                    stableFrames = 0
-                    mainHandler.post { if (!busy) takePhoto() }
+                if (autoModeEnabled.get() && autoRunning.get()) {
+                    stableFrames++
+                    val now = System.currentTimeMillis()
+                    if (stableFrames >= 12 && now - lastAutoCaptureAt > 4000 && !busy) {
+                        lastAutoCaptureAt = now
+                        stableFrames = 0
+                        mainHandler.post { if (!busy && autoRunning.get()) takePhoto() }
+                    }
                 }
             } else {
                 stableFrames = 0
