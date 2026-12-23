@@ -38,9 +38,11 @@ jobs:
         run: gradle wrapper --gradle-version=8.9
 
       - name: Build Debug APK
+        shell: bash
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace --info 2>&1 | tee gradle_output.log
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle_output.log
 
       - name: Upload Gradle log
         if: failure()
@@ -51,9 +53,9 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
-        if: success() || failure()
         with:
           name: LabelScan-debug
           path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
