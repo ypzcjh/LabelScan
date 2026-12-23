@@ -12,8 +12,8 @@ import androidx.recyclerview.widget.RecyclerView
 class RecordAdapter(private val records: List<Pair<String, String>>) : RecyclerView.Adapter<RecordAdapter.ViewHolder>() {
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-        val tvModel: TextView = view.findViewById(R.id.tv_item_model)
-        val tvSerial: TextView = view.findViewById(R.id.tv_item_serial)
+        val tvModel: TextView = view.findViewById(android.R.id.text1)
+        val tvSerial: TextView = view.findViewById(android.R.id.text2)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
