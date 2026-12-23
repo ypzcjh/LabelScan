@@ -5,10 +5,6 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  actions: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -44,34 +40,11 @@ jobs:
       - name: Build Debug APK
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace --info 2>&1 | tee gradle_output.log
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1
 
-      - name: Upload Gradle log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gradle-output-log
-          path: gradle_output.log
-          if-no-files-found: warn
-
-      - name: Upload APK as artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: LabelScan-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-
-      - name: Create Release and Upload APK
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: "LabelScan v1.0.${{ github.run_number }}"
-          body: |
-            ## LabelScan APK
-            - 绿框自动定位银灰色铭牌
-            - 红框 OCR 识别型号与产品编号
-            - 离线识别（ONNX 模型 + 字模后备）
-            - 导出 CSV / XLSX
-          files: app/build/outputs/apk/debug/*.apk
-          make_latest: true
-          fail_on_unmatched_files: false
