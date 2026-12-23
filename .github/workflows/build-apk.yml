@@ -20,26 +20,25 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Accept Android licenses
+      - name: Accept Android licenses & install build tools
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
-          echo "SDK ready at $ANDROID_HOME"
-          ls $ANDROID_HOME/platforms/ || echo "no platforms"
+          echo "SDK ready"
 
       - name: Download OCR model
         run: |
           chmod +x download_models.sh
           ./download_models.sh
 
-      - name: Generate Gradle wrapper
+      - name: Generate Gradle wrapper at root
         run: |
-          cd app && gradle wrapper --gradle-version=8.9 2>/dev/null; cd ..
-          ls -la gradlew 2>/dev/null && chmod +x gradlew || echo "need gradlew manually"
+          gradle wrapper --gradle-version=8.9
 
       - name: Build Debug APK
         run: |
-          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 || exit 1
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
