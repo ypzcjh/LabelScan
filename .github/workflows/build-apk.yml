@@ -18,17 +18,36 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Android SDK
+        run: |
+          export ANDROID_HOME=$HOME/android
+          export ANDROID_SDK_ROOT=$HOME/android
+          mkdir -p $ANDROID_SDK_ROOT/cmdline-tools
+          cd /tmp
+          curl -sLO https://github.com/ShashiTirumala/setup-android-sdk/releases/download/v1.0.0/android-sdk.zip || \
+          curl -sLO https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q commandlinetools-linux-11076708_latest.zip -d $ANDROID_SDK_ROOT/cmdline-tools/
+          mv $ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools $ANDROID_SDK_ROOT/cmdline-tools/latest 2>/dev/null || true
+          ls -la $ANDROID_SDK_ROOT/cmdline-tools/
+          yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" > /dev/null 2>&1 || true
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+          echo "Android SDK setup complete"
 
       - name: Download OCR model & create gradle wrapper
         run: |
           chmod +x download_models.sh
           ./download_models.sh
-          gradle wrapper --gradle-version=8.9
+          gradle wrapper --gradle-version=8.9 2>/dev/null || true
+
+      - name: Grant execute permission
+        run: chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
