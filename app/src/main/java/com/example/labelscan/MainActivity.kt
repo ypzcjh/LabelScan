@@ -13,9 +13,12 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -24,10 +27,13 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraControl
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -46,10 +52,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayImage: ImageView
     private lateinit var resultText: TextView
     private lateinit var statusText: TextView
+    private lateinit var guideView: GuideOverlayView
     private lateinit var engine: OcrEngine
     private lateinit var store: RecordStore
     private var template: Template = RoiTemplate.DEFAULT
     private var imageCapture: ImageCapture? = null
+    private var cameraControl: CameraControl? = null
+    private var zoomState: ZoomState? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val workExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -77,11 +86,24 @@ class MainActivity : AppCompatActivity() {
         template = RoiTemplate.load(this)
         engine = OcrEngine(this)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#F5F6F8")) }
+
+        val previewBox = FrameLayout(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        root.addView(previewView)
+        previewBox.addView(previewView)
+        guideView = GuideOverlayView(this)
+        previewBox.addView(guideView)
+        previewView.setOnTouchListener { _, ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                val w = previewView.width.toFloat(); val h = previewView.height.toFloat()
+                if (w > 0 && h > 0) focusAt(ev.x / w, ev.y / h)
+            }
+            true
+        }
+        root.addView(previewBox)
+
         overlayImage = ImageView(this).apply {
             setBackgroundColor(Color.parseColor("#1A1A1A")); scaleType = ImageView.ScaleType.FIT_CENTER
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(150))
@@ -97,6 +119,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), 0, dp(14), dp(10)); text = "初始化中…"
         }
         root.addView(statusText)
+
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(10)) }
         fun addButton(label: String, action: () -> Unit) {
             bar.addView(Button(this).apply {
@@ -108,21 +131,28 @@ class MainActivity : AppCompatActivity() {
         addButton("拍照识别") { takePhoto() }
         addButton("相册批量") { pickImages.launch("image/*") }
         addButton("校准区域") { calibrate.launch(Intent(this, CalibrationActivity::class.java)) }
+        addButton("放大") { zoomStep(0.25f) }
+        addButton("缩小") { zoomStep(-0.25f) }
+        addButton("历史") { showHistory() }
         addButton("导出 Excel") { createXlsx.launch("铭牌记录.xlsx") }
-        addButton("分享 CSV") { runCatching { startActivity(Intent.createChooser(store.shareCsvIntent(), "分享 CSV")) }.onFailure { toast("分享失败：${it.message}") } }
+        addButton("分享") { shareCurrent() }
         addButton("查看表格") { showTable() }
-        addButton("撤销") { store.deleteLast(); status("已撤销，当前 ${store.size()} 行"); resultText.text = lastRowText() }
+        addButton("撤销") { store.deleteLast(); store.autoSaveXlsx(); refreshStatus(); resultText.text = lastRowText() }
         addButton("清空") {
             AlertDialog.Builder(this).setTitle("清空记录").setMessage("将删除全部 ${store.size()} 行记录，不可恢复。")
-                .setPositiveButton("清空") { _, _ -> store.clear(); status("记录已清空"); resultText.text = "型号：—\n产品编号：—" }
+                .setPositiveButton("清空") { _, _ -> store.clear(); store.autoSaveXlsx(); refreshStatus(); resultText.text = "型号：—\n产品编号：—" }
                 .setNegativeButton("取消", null).show()
         }
         val scroller = HorizontalScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT) }
         scroller.addView(bar); root.addView(scroller)
         setContentView(root)
+
         workExecutor.execute {
             engine.init()
-            mainHandler.post { status("就绪 · ${engine.engineName} · 已有 ${store.size()} 行"); store.all().lastOrNull()?.let { resultText.text = "型号：${it.model}\n产品编号：${it.serial}" } }
+            mainHandler.post {
+                status("就绪 · ${engine.engineName} · 已有 ${store.size()} 行")
+                store.all().lastOrNull()?.let { resultText.text = "型号：${it.model}\n产品编号：${it.serial}" }
+            }
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera() else requestCamera.launch(Manifest.permission.CAMERA)
     }
@@ -133,15 +163,43 @@ class MainActivity : AppCompatActivity() {
             try {
                 val provider = future.get()
                 val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                imageCapture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0).build()
-                provider.unbindAll(); provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+                imageCapture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
+                    .build()
+                provider.unbindAll()
+                val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+                cameraControl = cam.cameraControl
+                zoomState = cam.cameraInfo.zoomState.value
+                cam.cameraInfo.zoomState.observe(this) { z -> zoomState = z }
+                focusAt(0.5f, 0.5f, true)
             } catch (t: Throwable) { status("相机启动失败：${t.message}") }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun focusAt(nx: Float, ny: Float, silent: Boolean = false) {
+        val cc = cameraControl ?: return
+        try {
+            val factory = previewView.meteringPointFactory
+            val point = factory.createPoint(nx * previewView.width, ny * previewView.height)
+            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE).build()
+            cc.startFocusAndMetering(action)
+            if (!silent) toast("已对焦")
+        } catch (t: Throwable) { /* ignore */ }
+    }
+
+    private fun zoomStep(delta: Float) {
+        val cc = cameraControl ?: run { toast("相机未就绪"); return }
+        val zs = zoomState ?: run { toast("相机未就绪"); return }
+        val target = (zs.zoomRatio + delta).coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+        cc.setZoomRatio(target)
+        status("变焦 ${String.format(Locale.US, "%.1fx", target)}")
     }
 
     private fun takePhoto() {
         if (busy) { toast("正在处理上一张，请稍候"); return }
         val cap = imageCapture ?: run { toast("相机未就绪"); return }
+        focusAt(0.5f, 0.5f, true)
         val dir = File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "captures").apply { mkdirs() }
         val file = File(dir, "IMG_${System.currentTimeMillis()}.jpg")
         cap.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), cameraExecutor, object : ImageCapture.OnImageSavedCallback {
@@ -163,31 +221,98 @@ class MainActivity : AppCompatActivity() {
                 val overlay = PlateLocator.overlay(plate, template)
                 val values = template.fields.map { f -> engine.recognize(RoiTemplate.cropField(plate, f), f.kind) }
                 val row = RecordStore.Row(model = values.getOrElse(0) { "" }, serial = values.getOrElse(1) { "" }, time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date()), image = tag)
-                store.append(row)
+
                 mainHandler.post {
                     overlayImage.setImageBitmap(overlay)
                     resultText.text = "型号：${row.model}\n产品编号：${row.serial}"
-                    status("第 ${store.size()} 行 · ${if (quad != null) "绿框已定位" else "⚠ 未找到绿框，按整图缩放"} · ${engine.engineName}")
-                    if (row.model.isEmpty() || row.serial.isEmpty()) toast("有字段未识别，可用「校准区域」调整红框")
-                    busy = false
+                    if (quad != null) {
+                        askConfirmOrRetake(row, quad != null)
+                    } else {
+                        store.append(row); store.autoSaveXlsx()
+                        status("第 ${store.size()} 行 · ⚠ 未找到绿框，按整图缩放 · ${engine.engineName}")
+                        if (row.model.isEmpty() || row.serial.isEmpty()) toast("有字段未识别，可用「校准区域」调整红框")
+                        busy = false
+                    }
                 }
             } catch (t: Throwable) { mainHandler.post { status("处理失败：${t.message}"); busy = false } }
         }
     }
 
+    private fun askConfirmOrRetake(row: RecordStore.Row, located: Boolean) {
+        AlertDialog.Builder(this)
+            .setTitle("识别结果确认")
+            .setMessage("型号：${row.model}\n产品编号：${row.serial}\n\n点确认将自动保存到 Excel")
+            .setPositiveButton("确认") { _, _ ->
+                store.append(row)
+                val ok = store.autoSaveXlsx()
+                status("第 ${store.size()} 行 · ${if (located) "已定位" else "整图缩放"} · 已自动保存 Excel${if (ok) "" else "(失败)"}")
+                if (row.model.isEmpty() || row.serial.isEmpty()) toast("有字段未识别，可用「校准区域」调整红框")
+                busy = false
+            }
+            .setNeutralButton("编辑") { _, _ -> editThenSave(row) }
+            .setNegativeButton("重拍") { _, _ ->
+                status("已取消，请重新拍摄"); overlayImage.setImageBitmap(null); resultText.text = "型号：—\n产品编号：—"; busy = false
+            }
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun editThenSave(row: RecordStore.Row) {
+        val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(4)) }
+        val etModel = EditText(this).apply { hint = "型号"; setText(row.model) }
+        val etSerial = EditText(this).apply { hint = "产品编号"; setText(row.serial) }
+        container.addView(etModel); container.addView(etSerial)
+        AlertDialog.Builder(this).setTitle("编辑识别结果").setView(container)
+            .setPositiveButton("保存") { _, _ ->
+                val updated = row.copy(model = etModel.text.toString().trim(), serial = etSerial.text.toString().trim())
+                store.append(updated); store.autoSaveXlsx()
+                resultText.text = "型号：${updated.model}\n产品编号：${updated.serial}"
+                status("第 ${store.size()} 行 · 已保存")
+                busy = false
+            }
+            .setNegativeButton("取消") { _, _ -> busy = false }
+            .setOnCancelListener { busy = false }
+            .show()
+    }
+
     private fun exportXlsx(uri: Uri) {
         try {
             contentResolver.openOutputStream(uri)?.use { store.writeXlsx(it) } ?: throw IllegalStateException("无法打开输出流")
-            toast("已导出 ${store.size()} 行（两列）"); status("已导出 XLSX：${store.size()} 行 × 2 列")
+            toast("已导出 ${store.size()} 行"); status("已导出 XLSX：${store.size()} 行")
         } catch (t: Throwable) { toast("导出失败：${t.message}") }
+    }
+
+    private fun shareCurrent() {
+        val f = store.autoXlsxFile
+        if (!f.exists()) { store.autoSaveXlsx() }
+        if (f.exists()) {
+            runCatching { startActivity(Intent.createChooser(store.shareXlsxIntent(), "分享 Excel")) }
+                .onFailure { runCatching { startActivity(Intent.createChooser(store.shareCsvIntent(), "分享 CSV")) }.onFailure { toast("分享失败：${it.message}") } }
+        } else {
+            runCatching { startActivity(Intent.createChooser(store.shareCsvIntent(), "分享 CSV")) }.onFailure { toast("分享失败：${it.message}") }
+        }
+    }
+
+    private fun showHistory() {
+        val rows = store.all()
+        if (rows.isEmpty()) { toast("暂无记录"); return }
+        val items = rows.mapIndexed { i, r -> "${i + 1}. ${r.model} / ${r.serial}  (${r.time})" }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("历史记录（${rows.size()} 条，点某条可删除）")
+            .setItems(items) { _, which ->
+                AlertDialog.Builder(this).setTitle("删除这一条？").setMessage(items[which])
+                    .setPositiveButton("删除") { _, _ -> store.deleteAt(which); store.autoSaveXlsx(); refreshStatus(); toast("已删除第 ${which + 1} 条") }
+                    .setNegativeButton("取消", null).show()
+            }
+            .setNegativeButton("关闭", null).show()
     }
 
     private fun showTable() {
         val tv = TextView(this).apply { text = store.csvText().removePrefix("\uFEFF"); textSize = 13f; setTextColor(Color.parseColor("#111111")); setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        AlertDialog.Builder(this).setTitle("记录（${store.size()} 行 × 2 列）").setView(ScrollView(this).apply { addView(tv) }).setPositiveButton("关闭", null).show()
+        AlertDialog.Builder(this).setTitle("记录（${store.size()} 行）").setView(ScrollView(this).apply { addView(tv) }).setPositiveButton("关闭", null).show()
     }
 
     private fun lastRowText(): String { val last = store.all().lastOrNull() ?: return "型号：—\n产品编号：—"; return "型号：${last.model}\n产品编号：${last.serial}" }
+    private fun refreshStatus() { status("就绪 · ${engine.engineName} · 已有 ${store.size()} 行") }
     private fun status(s: String) { statusText.text = s }
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
