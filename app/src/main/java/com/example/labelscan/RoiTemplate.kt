@@ -6,7 +6,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class FieldKind { ALNUM_DASH, DIGITS, ANY }
-
 data class Field(val key: String, val label: String, val u0: Float, val v0: Float, val u1: Float, val v1: Float, val kind: FieldKind)
 data class Template(val fields: List<Field>)
 
@@ -29,7 +28,7 @@ object RoiTemplate {
                     o.getDouble("u1").toFloat(), o.getDouble("v1").toFloat(), runCatching { FieldKind.valueOf(o.getString("kind")) }.getOrDefault(FieldKind.ANY))
             }
             if (list.size == 2) Template(list) else DEFAULT
-        } catch (_: Exception) { DEFAULT }
+        } catch (e: Exception) { DEFAULT }
     }
 
     fun save(ctx: Context, t: Template) {

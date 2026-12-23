@@ -41,7 +41,7 @@ class OcrEngine(private val ctx: Context) {
 
     fun recognize(bmp: Bitmap, kind: FieldKind): String {
         val s = session
-        val raw = if (s != null) { try { onnx(bmp, s) } catch (_: Throwable) { fallback.recognize(bmp, kind) } } else { fallback.recognize(bmp, kind) }
+        val raw = if (s != null) { try { onnx(bmp, s) } catch (t: Throwable) { fallback.recognize(bmp, kind) } } else { fallback.recognize(bmp, kind) }
         val cleaned = RoiTemplate.sanitize(raw, kind)
         return if (cleaned.length < 3) RoiTemplate.sanitize(fallback.recognize(bmp, kind), kind) else cleaned
     }
@@ -79,5 +79,5 @@ class OcrEngine(private val ctx: Context) {
         } finally { result.close(); tensor.close() }
     }
 
-    fun close() { try { session?.close() } catch (_: Throwable) {}; try { env?.close() } catch (_: Throwable) {}; session = null; env = null }
+    fun close() { try { session?.close() } catch (t: Throwable) {}; try { env?.close() } catch (t: Throwable) {}; session = null; env = null }
 }

@@ -22,9 +22,7 @@ object PlateLocator {
     private class Run(val x0: Int, val x1: Int, val y: Int)
     private class Agg {
         var area = 0; var minX = Int.MAX_VALUE; var maxX = Int.MIN_VALUE; var minY = Int.MAX_VALUE; var maxY = Int.MIN_VALUE
-        fun add(x0: Int, x1: Int, y: Int) {
-            area += x1 - x0 + 1; if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1; if (y < minY) minY = y; if (y > maxY) maxY = y
-        }
+        fun add(x0: Int, x1: Int, y: Int) { area += x1 - x0 + 1; if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1; if (y < minY) minY = y; if (y > maxY) maxY = y }
     }
 
     fun locate(src: Bitmap): Quad? {
@@ -42,13 +40,13 @@ object PlateLocator {
         val runs = ArrayList<Run>(w * 2); val parent = ArrayList<Int>(w * 2)
         fun root(i: Int): Int { var r = i; while (parent[r] != r) { parent[r] = parent[parent[r]]; r = parent[r] }; return r }
         fun union(a: Int, b: Int) { val ra = root(a); val rb = root(b); if (ra != rb) parent[rb] = ra }
-        var ps = 0; var pe = 0
+        var prevS = 0; var prevE = 0
         for (y in 0 until h) {
             val off = y * w; val rs = runs.size; var x = 0
             while (x < w) { if (mask[off + x] == 0.toByte()) { x++; continue }; val s = x; while (x < w && mask[off + x] == 1.toByte()) x++; runs.add(Run(s, x - 1, y)); parent.add(parent.size) }
             val re = runs.size
-            for (i in rs until re) for (j in ps until pe) { val p = runs[j]; if (p.x1 >= runs[i].x0 && p.x0 <= runs[i].x1) union(i, j) }
-            ps = rs; pe = re
+            for (i in rs until re) for (j in prevS until prevE) { val p = runs[j]; if (p.x1 >= runs[i].x0 && p.x0 <= runs[i].x1) union(i, j) }
+            prevS = rs; prevE = re
         }
         val aggs = HashMap<Int, Agg>()
         for (i in runs.indices) aggs.getOrPut(root(i)) { Agg() }.add(runs[i].x0, runs[i].x1, runs[i].y)
@@ -60,19 +58,19 @@ object PlateLocator {
             val score = a.area * fill; if (score > bestScore) { bestScore = score; bestR = rt }
         }
         if (bestR < 0) return null
-        val c = IntArray(aggs[bestR]!!.area * 2); var n = 0
-        for (i in runs.indices) { if (root(i) != bestR) continue; val r = runs[i]; var x = r.x0; while (x <= r.x1) { c[n * 2] = x; c[n * 2 + 1] = r.y; n++; x++ } }
+        val coords = IntArray(aggs[bestR]!!.area * 2); var n = 0
+        for (i in runs.indices) { if (root(i) != bestR) continue; val r = runs[i]; var x = r.x0; while (x <= r.x1) { coords[n * 2] = x; coords[n * 2 + 1] = r.y; n++; x++ } }
         if (n < 100) return null
         var iMinSum = 0; var iMaxSum = 0; var iMinDif = 0; var iMaxDif = 0
         var minSum = Int.MAX_VALUE; var maxSum = Int.MIN_VALUE; var minDif = Int.MAX_VALUE; var maxDif = Int.MIN_VALUE
         for (k in 0 until n) {
-            val x = c[k * 2]; val y = c[k * 2 + 1]; val s = x + y; val d = x - y
+            val x = coords[k * 2]; val y = coords[k * 2 + 1]; val s = x + y; val d = x - y
             if (s < minSum) { minSum = s; iMinSum = k }; if (s > maxSum) { maxSum = s; iMaxSum = k }
             if (d < minDif) { minDif = d; iMinDif = k }; if (d > maxDif) { maxDif = d; iMaxDif = k }
         }
         val idx = listOf(iMinSum, iMaxDif, iMaxSum, iMinDif).distinct()
         if (idx.size != 4) return fallbackQuad(aggs[bestR]!!, scale)
-        val p = idx.map { k -> refine(c, n, k, 14f) }
+        val p = idx.map { k -> refine(coords, n, k, 14f) }
         val tl = p.minByOrNull { it.x + it.y } ?: return null; val br = p.maxByOrNull { it.x + it.y } ?: return null
         val rest = p.filter { it !== tl && it !== br }; if (rest.size != 2) return fallbackQuad(aggs[bestR]!!, scale)
         val tr = if (rest[0].x - rest[0].y > rest[1].x - rest[1].y) rest[0] else rest[1]

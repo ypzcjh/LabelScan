@@ -29,8 +29,7 @@ class RecordStore(private val ctx: Context) {
         }
     }
 
-    fun all(): List<Row> = rows.toList()
-    fun size(): Int = rows.size
+    fun all(): List<Row> = rows.toList(); fun size(): Int = rows.size
 
     fun append(row: Row) {
         rows.add(row)
