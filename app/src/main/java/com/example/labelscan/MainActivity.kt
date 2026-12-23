@@ -13,7 +13,9 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.ViewGroup
 import android.widget.Button
@@ -59,12 +61,23 @@ class MainActivity : AppCompatActivity() {
     private var imageCapture: ImageCapture? = null
     private var cameraControl: CameraControl? = null
     private var zoomState: ZoomState? = null
+    private var currentZoom = 1f
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val workExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var busy = false
+
+    // 连续自动对焦
+    private var autoFocusRunning = false
+    private val autoFocusRunnable = object : Runnable {
+        override fun run() {
+            if (!autoFocusRunning) return
+            triggerAutoFocus(silent = true)
+            mainHandler.postDelayed(this, 1200)
+        }
+    }
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startCamera() else status("需要相机权限才能拍照；仍可从相册导入图片")
@@ -95,13 +108,48 @@ class MainActivity : AppCompatActivity() {
         previewBox.addView(previewView)
         guideView = GuideOverlayView(this)
         previewBox.addView(guideView)
-        previewView.setOnTouchListener { _, ev ->
-            if (ev.actionMasked == MotionEvent.ACTION_UP) {
+
+        // 手势：点击对焦 + 双指捏合缩放
+        val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
                 val w = previewView.width.toFloat(); val h = previewView.height.toFloat()
-                if (w > 0 && h > 0) focusAt(ev.x / w, ev.y / h)
+                if (w > 0 && h > 0) {
+                    guideView.showFocus(e.x, e.y)
+                    focusAt(e.x / w, e.y / h, true)
+                    mainHandler.postDelayed({ guideView.focusDone() }, 500)
+                }
+                return true
             }
+            override fun onDown(e: MotionEvent): Boolean = true
+        })
+        val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(scaleDetector: ScaleGestureDetector): Boolean {
+                val delta = scaleDetector.scaleFactor
+                applyZoom(currentZoom * delta)
+                return true
+            }
+        })
+        previewView.setOnTouchListener { _, ev ->
+            scaleDetector.onTouchEvent(ev)
+            gestureDetector.onTouchEvent(ev)
             true
         }
+
+        // 右侧竖排变焦控制（比底部按钮更显眼）
+        val zoomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL).apply { setMargins(0, 0, dp(8), 0) }
+        }
+        fun zoomButton(label: String, delta: Float) {
+            zoomBar.addView(Button(this).apply {
+                text = label; isAllCaps = false; textSize = 20f
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { setMargins(0, dp(4), 0, dp(4)) }
+                setOnClickListener { applyZoom(currentZoom + delta) }
+            })
+        }
+        zoomButton("+", 0.5f)
+        zoomButton("-", -0.5f)
+        previewBox.addView(zoomBar)
         root.addView(previewBox)
 
         overlayImage = ImageView(this).apply {
@@ -131,8 +179,6 @@ class MainActivity : AppCompatActivity() {
         addButton("拍照识别") { takePhoto() }
         addButton("相册批量") { pickImages.launch("image/*") }
         addButton("校准区域") { calibrate.launch(Intent(this, CalibrationActivity::class.java)) }
-        addButton("放大") { zoomStep(0.25f) }
-        addButton("缩小") { zoomStep(-0.25f) }
         addButton("历史") { showHistory() }
         addButton("导出 Excel") { createXlsx.launch("铭牌记录.xlsx") }
         addButton("分享") { shareCurrent() }
@@ -171,10 +217,28 @@ class MainActivity : AppCompatActivity() {
                 val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
                 cameraControl = cam.cameraControl
                 zoomState = cam.cameraInfo.zoomState.value
-                cam.cameraInfo.zoomState.observe(this) { z -> zoomState = z }
-                focusAt(0.5f, 0.5f, true)
+                cam.cameraInfo.zoomState.observe(this) { z ->
+                    zoomState = z; currentZoom = z.zoomRatio
+                    guideView.setZoomText(String.format(Locale.US, "%.1fx", z.zoomRatio))
+                }
+                // 启动连续自动对焦
+                autoFocusRunning = true
+                mainHandler.post(autoFocusRunnable)
             } catch (t: Throwable) { status("相机启动失败：${t.message}") }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    /** 连续自动对焦（画面中心） */
+    private fun triggerAutoFocus(silent: Boolean) {
+        val cc = cameraControl ?: return
+        try {
+            val factory = previewView.meteringPointFactory
+            val point = factory.createPoint(previewView.width / 2f, previewView.height / 2f)
+            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                .setAutoCancelDuration(1, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            cc.startFocusAndMetering(action)
+        } catch (t: Throwable) { /* ignore */ }
     }
 
     private fun focusAt(nx: Float, ny: Float, silent: Boolean = false) {
@@ -188,12 +252,13 @@ class MainActivity : AppCompatActivity() {
         } catch (t: Throwable) { /* ignore */ }
     }
 
-    private fun zoomStep(delta: Float) {
-        val cc = cameraControl ?: run { toast("相机未就绪"); return }
-        val zs = zoomState ?: run { toast("相机未就绪"); return }
-        val target = (zs.zoomRatio + delta).coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
-        cc.setZoomRatio(target)
-        status("变焦 ${String.format(Locale.US, "%.1fx", target)}")
+    private fun applyZoom(target: Float) {
+        val cc = cameraControl ?: return
+        val zs = zoomState ?: return
+        val clamped = target.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+        cc.setZoomRatio(clamped)
+        currentZoom = clamped
+        guideView.setZoomText(String.format(Locale.US, "%.1fx", clamped))
     }
 
     private fun takePhoto() {
@@ -344,5 +409,5 @@ class MainActivity : AppCompatActivity() {
         return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
     }
 
-    override fun onDestroy() { super.onDestroy(); engine.close(); cameraExecutor.shutdown(); workExecutor.shutdown() }
+    override fun onDestroy() { autoFocusRunning = false; mainHandler.removeCallbacks(autoFocusRunnable); super.onDestroy(); engine.close(); cameraExecutor.shutdown(); workExecutor.shutdown() }
 }
