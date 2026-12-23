@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -34,8 +35,10 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraControl
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -48,6 +51,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
@@ -66,13 +70,15 @@ class MainActivity : AppCompatActivity() {
     private var currentZoom = 1f
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val workExecutor = Executors.newSingleThreadExecutor()
+    private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var busy = false
 
-    // 连续自动对焦
+    // 连续自动对焦 + 失败重试
     private var autoFocusRunning = false
+    private var focusRetries = 0
     private val autoFocusRunnable = object : Runnable {
         override fun run() {
             if (!autoFocusRunning) return
@@ -80,6 +86,11 @@ class MainActivity : AppCompatActivity() {
             mainHandler.postDelayed(this, 1200)
         }
     }
+
+    // 框内自动识别：稳定计时
+    private var stableFrames = 0
+    private var lastAutoCaptureAt = 0L
+    private val autoCaptureEnabled = AtomicBoolean(true)
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startCamera() else status("需要相机权限才能拍照；仍可从相册导入图片")
@@ -178,7 +189,6 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
-        // 第一行：圆形拍照按钮（居中）
         val shootRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -198,7 +208,6 @@ class MainActivity : AppCompatActivity() {
         shootRow.addView(View(this), LinearLayout.LayoutParams(0, dp(72), 1f))
         bottom.addView(shootRow)
 
-        // 第二、三排：8 个等宽按钮
         fun gridRow(labels: List<Pair<String, () -> Unit>>) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT) }
             labels.forEach { (label, action) ->
@@ -250,8 +259,14 @@ class MainActivity : AppCompatActivity() {
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
                     .build()
+                // 实时帧分析（低分辨率）用于动态锁定与自动识别
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .build()
+                analysis.setAnalyzer(analysisExecutor) { proxy -> analyzeFrame(proxy) }
                 provider.unbindAll()
-                val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+                val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis)
                 cameraControl = cam.cameraControl
                 zoomState = cam.cameraInfo.zoomState.value
                 // 恢复上次保存的变焦
@@ -273,6 +288,35 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    /** 实时帧分析：检测铭牌区域 → 更新框位置 → 稳定则自动拍照 */
+    private fun analyzeFrame(proxy: ImageProxy) {
+        try {
+            val box = PlateTracker.detect(proxy)
+            if (box != null) {
+                // ImageAnalysis 默认旋转 90°（竖屏），需要映射
+                val rot = proxy.imageInfo.rotationDegrees
+                val mapped = PlateTracker.rotateToPortrait(box, rot)
+                val rect = RectF(mapped.left, mapped.top, mapped.right, mapped.bottom)
+                mainHandler.post { guideView.setLockedBox(rect) }
+                // 稳定计数
+                stableFrames++
+                val now = System.currentTimeMillis()
+                if (stableFrames >= 15 && now - lastAutoCaptureAt > 4000 && !busy && autoCaptureEnabled.get()) {
+                    lastAutoCaptureAt = now
+                    stableFrames = 0
+                    mainHandler.post { if (!busy) takePhoto() }
+                }
+            } else {
+                stableFrames = 0
+                mainHandler.post { guideView.setLockedBox(null) }
+            }
+        } catch (t: Throwable) {
+            /* ignore */
+        } finally {
+            proxy.close()
+        }
+    }
+
     private fun triggerAutoFocus(silent: Boolean) {
         val cc = cameraControl ?: return
         try {
@@ -281,7 +325,22 @@ class MainActivity : AppCompatActivity() {
             val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
                 .setAutoCancelDuration(1, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
-            cc.startFocusAndMetering(action)
+            val future = cc.startFocusAndMetering(action)
+            future.addListener({
+                try {
+                    val result = future.get()
+                    if (result.isFocusSuccessful) {
+                        focusRetries = 0
+                    } else if (focusRetries < 2) {
+                        focusRetries++
+                        mainHandler.postDelayed({ triggerAutoFocus(silent) }, 400)
+                    } else {
+                        focusRetries = 0
+                        if (!silent) toast("对焦失败，请调整距离/光线")
+                        status("对焦失败，请靠近一点或增加光线")
+                    }
+                } catch (t: Throwable) { /* ignore */ }
+            }, ContextCompat.getMainExecutor(this))
         } catch (t: Throwable) { /* ignore */ }
     }
 
@@ -303,7 +362,6 @@ class MainActivity : AppCompatActivity() {
         cc.setZoomRatio(clamped)
         currentZoom = clamped
         guideView.setZoomText(String.format(Locale.US, "%.1fx", clamped))
-        // 记住上次变焦
         getSharedPreferences("labelscan", MODE_PRIVATE).edit().putFloat("zoom_ratio", clamped).apply()
     }
 
@@ -455,5 +513,5 @@ class MainActivity : AppCompatActivity() {
         return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
     }
 
-    override fun onDestroy() { autoFocusRunning = false; mainHandler.removeCallbacks(autoFocusRunnable); super.onDestroy(); engine.close(); cameraExecutor.shutdown(); workExecutor.shutdown() }
+    override fun onDestroy() { autoFocusRunning = false; mainHandler.removeCallbacks(autoFocusRunnable); super.onDestroy(); engine.close(); cameraExecutor.shutdown(); workExecutor.shutdown(); analysisExecutor.shutdown() }
 }
