@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">铭牌扫描</string>
+    <string name="btn_scan">拍照识别</string>
+    <string name="btn_calibrate">校准区域</string>
+    <string name="btn_export">导出 Excel</string>
+    <string name="btn_share">分享 CSV</string>
+    <string name="btn_clear">清空记录</string>
+    <string name="btn_undo">撤销</string>
+    <string name="tv_status_ready">就绪</string>
+    <string name="tv_model_label">型号</string>
+    <string name="tv_sn_label">产品编号</string>
+    <string name="msg_no_records">暂无记录</string>
+    <string name="msg_scanning">识别中…</string>
+    <string name="msg_model_not_found">未检测到铭牌区域</string>
+    <string name="msg_no_ocr">暂未识别到文字</string>
+    <string name="msg_calibrate_saved">校准已保存</string>
+    <string name="msg_exported">已导出</string>
+    <string name="msg_shared">已分享</string>
+    <string name="tv_field_model">型号</string>
+    <string name="tv_field_sn">产品编号</string>
+</resources>

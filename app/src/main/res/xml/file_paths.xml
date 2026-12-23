@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="ocr_models" path="assets/ocr/" />
+    <external-files-path name="exports" path="/" />
+    <cache-path name="cache" path="/" />
+</paths>
