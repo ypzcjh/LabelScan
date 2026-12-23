@@ -37,12 +37,12 @@ jobs:
       - name: Generate Gradle wrapper at root
         run: gradle wrapper --gradle-version=8.9
 
-      - name: Build Debug APK
+      - name: Build Debug APK (both detectors)
         shell: bash
         run: |
           set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle_output.log
+          ./gradlew assembleLocatorDebug assembleCvDebug --no-daemon --stacktrace 2>&1 | tee gradle_output.log
 
       - name: Upload Gradle log
         if: failure()
@@ -52,10 +52,18 @@ jobs:
           path: gradle_output.log
           if-no-files-found: warn
 
-      - name: Upload APK
+      - name: Upload APK (locator / A版)
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: LabelScan-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: LabelScan-locator-debug
+          path: app/build/outputs/apk/locator/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload APK (cv / B版)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LabelScan-cv-debug
+          path: app/build/outputs/apk/cv/debug/*.apk
           if-no-files-found: error

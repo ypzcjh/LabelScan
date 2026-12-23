@@ -288,6 +288,7 @@ class MainActivity : AppCompatActivity() {
 
         workExecutor.execute {
             engine.init()
+            if (BuildConfig.USE_OPENCV) CvPlateTracker.init()
             mainHandler.post {
                 status("就绪 · ${engine.engineName} · 已有 ${store.size()} 行")
                 store.all().lastOrNull()?.let { resultText.text = "型号：${it.model}\n产品编号：${it.serial}" }
@@ -340,7 +341,11 @@ class MainActivity : AppCompatActivity() {
     /** 实时帧分析：检测铭牌区域 → 更新框 → 稳定则自动拍照（仅自动模式启动时） */
     private fun analyzeFrame(proxy: ImageProxy) {
         try {
-            val box = PlateTracker.detect(proxy)
+            val box: PlateTracker.Box? = if (BuildConfig.USE_OPENCV) {
+                CvPlateTracker.detect(proxy)?.let { PlateTracker.Box(it.left, it.top, it.right, it.bottom) }
+            } else {
+                PlateTracker.detect(proxy)
+            }
             if (box != null) {
                 val rot = proxy.imageInfo.rotationDegrees
                 val mapped = PlateTracker.rotateToPortrait(box, rot)

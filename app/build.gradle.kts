@@ -15,6 +15,26 @@ android {
         versionName = "1.0"
     }
 
+    flavorDimensions += "detector"
+    productFlavors {
+        create("locator") {
+            dimension = "detector"
+            applicationId = "com.example.labelscan"
+            versionNameSuffix = "-locator"
+            buildConfigField("boolean", "USE_OPENCV", "false")
+        }
+        create("cv") {
+            dimension = "detector"
+            applicationId = "com.example.labelscan.cv"
+            versionNameSuffix = "-cv"
+            buildConfigField("boolean", "USE_OPENCV", "true")
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -51,4 +71,7 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraVersion")
 
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
+
+    // OpenCV 只在 cv flavor 里引入
+    add("cvImplementation", "org.opencv:opencv:4.10.0")
 }
