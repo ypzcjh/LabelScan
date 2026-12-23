@@ -1,134 +1,112 @@
 package com.example.labelscan
 
 import android.graphics.Bitmap
-import kotlin.math.abs
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import kotlin.math.coerceAtLeast
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
-/**
- * 字模匹配兜底：当 ONNX 模型加载失败时，用简单的黑白模板匹配识别标准印刷字体。
- * 覆盖 0-9、A-Z，对纯数字（产品编号）准确率高，对混合字符（型号）可识别主要部分。
- */
 class TemplateFontOcr {
-    // 简化内置字模（5×7 点阵）
-    private val chars = mutableMapOf<Char, List<BooleanArray>>()
 
-    init {
-        // 数字 0-9
-        val digits = mapOf(
-            '0' to listOf(
-                "01110", "10001", "10011", "10101", "11001", "10001", "01110"
-            ),
-            '1' to listOf(
-                "00100", "01100", "00100", "00100", "00100", "00100", "01110"
-            ),
-            '2' to listOf(
-                "01110", "10001", "00001", "00010", "00100", "01000", "11111"
-            ),
-            '3' to listOf(
-                "01110", "10001", "00001", "00110", "00001", "10001", "01110"
-            ),
-            '4' to listOf(
-                "00010", "00110", "01010", "10010", "11111", "00010", "00010"
-            ),
-            '5' to listOf(
-                "11111", "10000", "11110", "00001", "00001", "10001", "01110"
-            ),
-            '6' to listOf(
-                "01110", "10000", "10000", "11110", "10001", "10001", "01110"
-            ),
-            '7' to listOf(
-                "11111", "00001", "00010", "00100", "01000", "10000", "10000"
-            ),
-            '8' to listOf(
-                "01110", "10001", "10001", "01110", "10001", "10001", "01110"
-            ),
-            '9' to listOf(
-                "01110", "10001", "10001", "01111", "00001", "00010", "01100"
-            )
-        )
-        for ((c, rows) in digits) {
-            chars[c] = rows.map { it.map { ch -> ch == '1' }.toBooleanArray() }
-        }
-        // TODO: 可扩展 A-Z 字母
+    companion object {
+        private const val GW = 20; private const val GH = 32
+        private const val WORK_H = 64
+        private const val ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-"
     }
 
-    fun match(bmp: Bitmap): String {
-        val w = bmp.width
-        val h = bmp.height
-        val pixels = IntArray(w * h)
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+    private val glyphs: Map<Char, FloatArray> = buildGlyphs()
 
-        // 二值化
-        val binary = BooleanArray(w * h)
-        var sum = 0L
-        for (i in pixels.indices) {
-            val lum = ((pixels[i] ushr 16) and 0xff) + ((pixels[i] ushr 8) and 0xff) + (pixels[i] and 0xff)
-            sum += lum / 3
-        }
-        val threshold = (sum / pixels.size).toInt().coerceIn(100, 200)
-        for (i in pixels.indices) {
-            val lum = ((pixels[i] ushr 16) and 0xff) + ((pixels[i] ushr 8) and 0xff) + (pixels[i] and 0xff)
-            binary[i] = lum / 3 < threshold
+    fun recognize(bmp: Bitmap, kind: FieldKind): String {
+        if (bmp.width < 8 || bmp.height < 8) return ""
+        val w = max(64, (bmp.width.toFloat() * WORK_H / bmp.height).roundToInt()); val h = WORK_H
+        val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+        val px = IntArray(w * h); scaled.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = FloatArray(w * h)
+        for (i in px.indices) { val c = px[i]; gray[i] = 0.299f*((c ushr 16) and 0xff) + 0.587f*((c ushr 8) and 0xff) + 0.114f*(c and 0xff) }
+        val th = otsu(gray) * 0.96f
+        val ink = BooleanArray(w * h) { gray[it] < th }
+
+        val rows = IntArray(h); val cols = IntArray(w)
+        for (y in 0 until h) { val off = y * w; for (x in 0 until w) if (ink[off + x]) { rows[y]++; cols[x]++ } }
+        for (y in 0 until h) { if (rows[y] > w * 0.78f) for (x in 0 until w) ink[y * w + x] = false }
+        for (x in 0 until w) { if (cols[x] > h * 0.78f) for (y in 0 until h) ink[y * w + x] = false }
+        rows.fill(0); cols.fill(0)
+        for (y in 0 until h) { val off = y * w; for (x in 0 until w) if (ink[off + x]) { rows[y]++; cols[x]++ } }
+
+        val activeRows = rows.indices.filter { rows[it] > max(1, (w * 0.012f).toInt()) }
+        if (activeRows.isEmpty()) return ""
+        val y0 = activeRows.first(); val y1 = activeRows.last()
+        if (y1 - y0 < 6) return ""
+
+        val raw = ArrayList<IntArray>(); var x = 0
+        while (x < w) { while (x < w && cols[x] == 0) x++; if (x >= w) break; val s = x; while (x < w && cols[x] > 0) x++; raw.add(intArrayOf(s, x - 1)) }
+        val segs = ArrayList<IntArray>()
+        for (r in raw) {
+            val last = segs.lastOrNull()
+            if (last != null && r[0] - last[1] - 1 <= 2 && (r[1] - last[0] + 1) <= h * 0.55f) { last[1] = r[1] } else segs.add(intArrayOf(r[0], r[1]))
         }
 
-        // 寻找字符列边界
-        val colDark = BooleanArray(w)
-        for (x in 0 until w) {
-            var dark = 0
-            for (y in 0 until h) {
-                if (binary[y * w + x]) dark++
+        val cand = when (kind) { FieldKind.DIGITS -> "0123456789"; FieldKind.ALNUM_DASH -> ALPHABET; FieldKind.ANY -> ALPHABET }
+        val sb = StringBuilder()
+        for (seg in segs) {
+            val sw = seg[1] - seg[0] + 1; if (sw < 3 || sw > h * 1.1f) continue
+            val f = feature(ink, w, seg[0], seg[1], y0, y1); var best = ' '; var score = 0.30f
+            for (c in cand) { val g = glyphs[c] ?: continue; var s = 0f; for (i in f.indices) s += f[i] * g[i]; if (s > score) { score = s; best = c } }
+            if (best != ' ') sb.append(best)
+        }
+        return sb.toString()
+    }
+
+    private fun feature(ink: BooleanArray, w: Int, x0: Int, x1: Int, y0: Int, y1: Int): FloatArray {
+        val a = FloatArray(GW * GH); val sw = x1 - x0 + 1; val sh = y1 - y0 + 1; var mean = 0f
+        for (gy in 0 until GH) { val sy = y0 + ((gy + 0.5f) * sh / GH).toInt().coerceIn(0, sh - 1); for (gx in 0 until GW) { val sx = x0 + ((gx + 0.5f) * sw / GW).toInt().coerceIn(0, sw - 1); val v = if (ink[sy * w + sx]) 1f else 0f; a[gy * GW + gx] = v; mean += v } }
+        mean /= a.size; var norm = 0f; for (i in a.indices) { a[i] -= mean; norm += a[i] * a[i] }
+        val d = sqrt(norm).coerceAtLeast(1e-6f); for (i in a.indices) a[i] /= d; return a
+    }
+
+    private fun buildGlyphs(): Map<Char, FloatArray> {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD); color = Color.BLACK; textSize = 36f; textAlign = Paint.Align.CENTER }
+        val map = HashMap<Char, FloatArray>()
+        for (c in ALPHABET) {
+            val b = Bitmap.createBitmap(52, 52, Bitmap.Config.ARGB_8888)
+            val cv = Canvas(b); cv.drawColor(Color.WHITE); val fm = p.fontMetrics; cv.drawText(c.toString(), 26f, 26f - (fm.ascent + fm.descent) / 2, p)
+            val px = IntArray(52 * 52); b.getPixels(px, 0, 52, 0, 0, 52, 52)
+            var x0 = 52; var y0 = 52; var x1 = -1; var y1 = -1
+            for (y in 0 until 52) for (x in 0 until 52) {
+                val q = px[y * 52 + x]
+                val lum = 0.299f*((q ushr 16) and 0xff) + 0.587f*((q ushr 8) and 0xff) + 0.114f*(q and 0xff)
+                if (lum < 128f) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y }
             }
-            colDark[x] = dark >= 2
-        }
-
-        val segs = mutableListOf<Pair<Int, Int>>()
-        var x = 0
-        while (x < w) {
-            while (x < w && !colDark[x]) x++
-            if (x >= w) break
-            val st = x
-            while (x < w && colDark[x]) x++
-            if (x - st >= 3) segs.add(Pair(st, x - 1))
-        }
-
-        val result = StringBuilder()
-        for ((x0, x1) in segs) {
-            val cw = x1 - x0 + 1
-            val cell = Array(h) { BooleanArray(cw) }
-            for (dy in 0 until h) {
-                for (dx in 0 until cw) {
-                    cell[dy][dx] = binary[dy * w + (x0 + dx)]
-                }
+            if (x1 < x0 || y1 < y0) continue
+            val sw = x1 - x0 + 1; val sh = y1 - y0 + 1
+            val a = FloatArray(GW * GH); var mean = 0f
+            for (gy in 0 until GH) for (gx in 0 until GW) {
+                val sx = x0 + ((gx + 0.5f) * sw / GW).toInt().coerceIn(0, sw - 1)
+                val sy = y0 + ((gy + 0.5f) * sh / GH).toInt().coerceIn(0, sh - 1)
+                val q = px[sy * 52 + sx]
+                val lum = 0.299f*((q ushr 16) and 0xff) + 0.587f*((q ushr 8) and 0xff) + 0.114f*(q and 0xff)
+                val v = if (lum < 128f) 1f else 0f; a[gy * GW + gx] = v; mean += v
             }
-
-            var bestChar = '?'
-            var bestScore = Float.MAX_VALUE
-            for ((ch, patterns) in chars) {
-                val ph = patterns.size
-                val pw = if (ph > 0) patterns[0].size else 1
-                val scale = minOf(cw.toFloat() / pw, h.toFloat() / ph)
-                val sw = (pw * scale).toInt().coerceIn(1, cw)
-                val sh = (ph * scale).toInt().coerceIn(1, h)
-                var diff = 0f
-                var count = 0
-                for (dy in 0 until h step 2) {
-                    for (dx in 0 until cw step 2) {
-                        val py = (dy * ph / h).coerceIn(0, ph - 1)
-                        val px = (dx * pw / cw).coerceIn(0, pw - 1)
-                        val expected = patterns[py][px]
-                        val actual = cell[dy][dx]
-                        if (expected != actual) diff++
-                        count++
-                    }
-                }
-                val score = diff / count
-                if (score < bestScore) {
-                    bestScore = score
-                    bestChar = ch
-                }
-            }
-            if (bestScore < 0.35f) result.append(bestChar)
+            mean /= a.size; var norm = 0f; for (i in a.indices) { a[i] -= mean; norm += a[i] * a[i] }
+            val d = sqrt(norm).coerceAtLeast(1e-6f); for (i in a.indices) a[i] /= d; map[c] = a
         }
+        return map
+    }
 
-        return result.toString()
+    private fun otsu(g: FloatArray): Float {
+        val hist = IntArray(256); for (v in g) hist[v.toInt().coerceIn(0, 255)]++
+        val total = g.size; var sum = 0f; for (i in 0..255) sum += i * hist[i]
+        var sumB = 0f; var wB = 0; var maxVar = -1f; var th = 128f
+        for (t in 0..255) {
+            wB += hist[t]; if (wB == 0) continue; val wF = total - wB; if (wF == 0) break
+            sumB += t * hist[t]; val mB = sumB / wB; val mF = (sum - sumB) / wF
+            val v = wB.toFloat() * wF * (mB - mF) * (mB - mF)
+            if (v > maxVar) { maxVar = v; th = t.toFloat() }
+        }
+        return th
     }
 }
