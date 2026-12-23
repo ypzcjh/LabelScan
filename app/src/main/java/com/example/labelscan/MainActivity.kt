@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -183,8 +184,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        // 左侧占位 + 右侧占位让快门在正中间
-        shootRow.addView(View(0, 0), LinearLayout.LayoutParams(0, dp(72), 1f))
+        shootRow.addView(View(this), LinearLayout.LayoutParams(0, dp(72), 1f))
         val shutter = Button(this).apply {
             text = ""; isAllCaps = false
             background = GradientDrawable().apply {
@@ -195,7 +195,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { takePhoto() }
         }
         shootRow.addView(shutter)
-        shootRow.addView(View(0, 0), LinearLayout.LayoutParams(0, dp(72), 1f))
+        shootRow.addView(View(this), LinearLayout.LayoutParams(0, dp(72), 1f))
         bottom.addView(shootRow)
 
         // 第二、三排：8 个等宽按钮
