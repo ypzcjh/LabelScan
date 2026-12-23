@@ -8,12 +8,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.GestureDetector
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
@@ -21,7 +23,6 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -90,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     }
     private val calibrate = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         template = RoiTemplate.load(this)
+        guideView.setBars(template.fields)
         status("区域模板已更新：${template.fields.joinToString { it.label }}")
     }
 
@@ -106,7 +108,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         previewBox.addView(previewView)
-        guideView = GuideOverlayView(this)
+        guideView = GuideOverlayView(this).apply { setBars(template.fields) }
         previewBox.addView(guideView)
 
         // 手势：点击对焦 + 双指捏合缩放
@@ -124,8 +126,7 @@ class MainActivity : AppCompatActivity() {
         })
         val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(scaleDetector: ScaleGestureDetector): Boolean {
-                val delta = scaleDetector.scaleFactor
-                applyZoom(currentZoom * delta)
+                applyZoom(currentZoom * scaleDetector.scaleFactor)
                 return true
             }
         })
@@ -135,10 +136,10 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // 右侧竖排变焦控制（比底部按钮更显眼）
+        // 右侧竖排变焦控制
         val zoomBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL).apply { setMargins(0, 0, dp(8), 0) }
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL).apply { setMargins(0, 0, dp(8), 0) }
         }
         fun zoomButton(label: String, delta: Float) {
             zoomBar.addView(Button(this).apply {
@@ -154,43 +155,79 @@ class MainActivity : AppCompatActivity() {
 
         overlayImage = ImageView(this).apply {
             setBackgroundColor(Color.parseColor("#1A1A1A")); scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(150))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(110))
         }
         root.addView(overlayImage)
         resultText = TextView(this).apply {
             textSize = 17f; setTextColor(Color.parseColor("#111111"))
-            setPadding(dp(14), dp(10), dp(14), dp(6)); text = "型号：—\n产品编号：—"
+            setPadding(dp(14), dp(6), dp(14), dp(4)); text = "型号：—\n产品编号：—"
         }
         root.addView(resultText)
         statusText = TextView(this).apply {
             textSize = 12f; setTextColor(Color.parseColor("#5A6472"))
-            setPadding(dp(14), 0, dp(14), dp(10)); text = "初始化中…"
+            setPadding(dp(14), 0, dp(14), dp(6)); text = "初始化中…"
         }
         root.addView(statusText)
 
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(4), dp(8), dp(10)) }
-        fun addButton(label: String, action: () -> Unit) {
-            bar.addView(Button(this).apply {
-                text = label; isAllCaps = false; textSize = 13f
-                setPadding(dp(12), dp(6), dp(12), dp(6)); setOnClickListener { action() }
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(4), 0, dp(4), 0) }
-            })
+        // ===== 底部操作区：圆形拍照按钮 + 两排按钮 =====
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#FFFFFF"))
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        addButton("拍照识别") { takePhoto() }
-        addButton("相册批量") { pickImages.launch("image/*") }
-        addButton("校准区域") { calibrate.launch(Intent(this, CalibrationActivity::class.java)) }
-        addButton("历史") { showHistory() }
-        addButton("导出 Excel") { createXlsx.launch("铭牌记录.xlsx") }
-        addButton("分享") { shareCurrent() }
-        addButton("查看表格") { showTable() }
-        addButton("撤销") { store.deleteLast(); store.autoSaveXlsx(); refreshStatus(); resultText.text = lastRowText() }
-        addButton("清空") {
-            AlertDialog.Builder(this).setTitle("清空记录").setMessage("将删除全部 ${store.size()} 行记录，不可恢复。")
-                .setPositiveButton("清空") { _, _ -> store.clear(); store.autoSaveXlsx(); refreshStatus(); resultText.text = "型号：—\n产品编号：—" }
-                .setNegativeButton("取消", null).show()
+
+        // 第一行：圆形拍照按钮（居中）
+        val shootRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        val scroller = HorizontalScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT) }
-        scroller.addView(bar); root.addView(scroller)
+        // 左侧占位 + 右侧占位让快门在正中间
+        shootRow.addView(View(0, 0), LinearLayout.LayoutParams(0, dp(72), 1f))
+        val shutter = Button(this).apply {
+            text = ""; isAllCaps = false
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#1565C0"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(72), dp(72))
+            setOnClickListener { takePhoto() }
+        }
+        shootRow.addView(shutter)
+        shootRow.addView(View(0, 0), LinearLayout.LayoutParams(0, dp(72), 1f))
+        bottom.addView(shootRow)
+
+        // 第二、三排：8 个等宽按钮
+        fun gridRow(labels: List<Pair<String, () -> Unit>>) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT) }
+            labels.forEach { (label, action) ->
+                row.addView(Button(this).apply {
+                    text = label; isAllCaps = false; textSize = 12f
+                    setPadding(0, dp(6), 0, dp(6))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+                    setOnClickListener { action() }
+                })
+            }
+            bottom.addView(row)
+        }
+        gridRow(listOf(
+            "相册批量" to { pickImages.launch("image/*") },
+            "校准区域" to { calibrate.launch(Intent(this, CalibrationActivity::class.java)) },
+            "历史" to { showHistory() },
+            "查看表格" to { showTable() }
+        ))
+        gridRow(listOf(
+            "导出 Excel" to { createXlsx.launch("铭牌记录.xlsx") },
+            "分享" to { shareCurrent() },
+            "撤销" to { store.deleteLast(); store.autoSaveXlsx(); refreshStatus(); resultText.text = lastRowText() },
+            "清空" to {
+                AlertDialog.Builder(this).setTitle("清空记录").setMessage("将删除全部 ${store.size()} 行记录，不可恢复。")
+                    .setPositiveButton("清空") { _, _ -> store.clear(); store.autoSaveXlsx(); refreshStatus(); resultText.text = "型号：—\n产品编号：—" }
+                    .setNegativeButton("取消", null).show()
+            }
+        ))
+        root.addView(bottom)
         setContentView(root)
 
         workExecutor.execute {
@@ -217,18 +254,25 @@ class MainActivity : AppCompatActivity() {
                 val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
                 cameraControl = cam.cameraControl
                 zoomState = cam.cameraInfo.zoomState.value
+                // 恢复上次保存的变焦
+                val saved = getSharedPreferences("labelscan", MODE_PRIVATE).getFloat("zoom_ratio", 1f)
+                val zs = zoomState
+                if (zs != null) {
+                    val target = saved.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+                    if (target > 1.01f) cam.cameraControl.setZoomRatio(target)
+                    currentZoom = target
+                    guideView.setZoomText(String.format(Locale.US, "%.1fx", target))
+                }
                 cam.cameraInfo.zoomState.observe(this) { z ->
                     zoomState = z; currentZoom = z.zoomRatio
                     guideView.setZoomText(String.format(Locale.US, "%.1fx", z.zoomRatio))
                 }
-                // 启动连续自动对焦
                 autoFocusRunning = true
                 mainHandler.post(autoFocusRunnable)
             } catch (t: Throwable) { status("相机启动失败：${t.message}") }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    /** 连续自动对焦（画面中心） */
     private fun triggerAutoFocus(silent: Boolean) {
         val cc = cameraControl ?: return
         try {
@@ -259,6 +303,8 @@ class MainActivity : AppCompatActivity() {
         cc.setZoomRatio(clamped)
         currentZoom = clamped
         guideView.setZoomText(String.format(Locale.US, "%.1fx", clamped))
+        // 记住上次变焦
+        getSharedPreferences("labelscan", MODE_PRIVATE).edit().putFloat("zoom_ratio", clamped).apply()
     }
 
     private fun takePhoto() {
