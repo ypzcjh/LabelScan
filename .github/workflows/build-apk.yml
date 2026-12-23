@@ -50,10 +50,27 @@ jobs:
           path: gradle_output.log
           if-no-files-found: warn
 
-      - name: Upload APK
+      - name: Upload APK as artifact
         uses: actions/upload-artifact@v4
-        if: success() || failure()
+        if: success()
         with:
           name: LabelScan-debug
           path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
+
+      - name: Create Release and Upload APK
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: "LabelScan v1.0.${{ github.run_number }}"
+          body: |
+            ## LabelScan APK
+            - 绿框自动定位银灰色铭牌
+            - 红框 OCR 识别型号与产品编号
+            - 离线识别（ONNX 模型 + 字模后备）
+            - 导出 CSV / XLSX
+          files: app/build/outputs/apk/debug/*.apk
+          generate_release_notes: false
+          make_latest: true
+          fail_on_unmatched_files: false
