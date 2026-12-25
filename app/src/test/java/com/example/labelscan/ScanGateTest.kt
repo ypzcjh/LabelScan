@@ -4,6 +4,11 @@ import org.junit.Assert.*
 
 class ScanGateTest {
     private val s = ScanSample(40,IntArray(768){110})
+    @Test fun tolerateSmallTranslation() {
+        val moved = ScanSample(40,IntArray(768){190},listOf(s.pixels))
+        assertTrue(moved.matches(s.pixels))
+        assertFalse(moved.copy(shifts=emptyList()).matches(s.pixels))
+    }
     @Test fun countAndTime() {
         val g = ScanGate()
         for(t in 0L..500L step 100L) assertFalse(g.accept(t,s,true))

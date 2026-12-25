@@ -35,6 +35,7 @@ class PlateTracker(frame: ImageProxy) {
     }
     fun sample(r: RectF, fields: List<Field>): ScanSample {
         val signature = IntArray(32*12*2)
+        val positions = IntArray(signature.size)
         var score = 100
         fields.forEachIndexed { i, f ->
             val left = ((r.left+r.width()*f.u0)*w).toInt().coerceIn(1,w-2)
@@ -56,9 +57,23 @@ class PlateTracker(frame: ImageProxy) {
             score = minOf(score,quality)
             for(y in 0 until 12) for(x in 0 until 32) {
                 val p = (top+y*(bottom-top)/12)*w+left+x*(right-left)/32
+                positions[i*384+y*32+x] = p
                 signature[i*384+y*32+x] = gray[p].toInt() and 255
             }
         }
-        return ScanSample(score,signature)
+        // Permit a small common translation, never shift the two fields independently.
+        val radius = (w/220).coerceIn(1,4)
+        val variants = if (score < 24) emptyList() else buildList<IntArray> {
+            for (dy in -radius..radius) for (dx in -radius..radius) {
+                if (dx == 0 && dy == 0) continue
+                add(IntArray(positions.size) { i ->
+                    val p = positions[i]
+                    val x = (p%w+dx).coerceIn(0,w-1)
+                    val y = (p/w+dy).coerceIn(0,h-1)
+                    gray[y*w+x].toInt() and 255
+                })
+            }
+        }
+        return ScanSample(score,signature,variants)
     }
 }
