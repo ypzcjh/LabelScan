@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.labelscan"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
     }
 
     flavorDimensions += "detector"
@@ -21,12 +21,14 @@ android {
             dimension = "detector"
             applicationId = "com.example.labelscan"
             versionNameSuffix = "-locator"
+            manifestPlaceholders["scanLabel"] = "铭牌 A 定框"
             buildConfigField("boolean", "USE_OPENCV", "false")
         }
         create("cv") {
             dimension = "detector"
             applicationId = "com.example.labelscan.cv"
             versionNameSuffix = "-cv"
+            manifestPlaceholders["scanLabel"] = "铭牌 B 找边"
             buildConfigField("boolean", "USE_OPENCV", "true")
         }
     }
@@ -56,6 +58,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.exifinterface:exifinterface:1.3.7")

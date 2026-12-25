@@ -64,11 +64,9 @@ class GuideOverlayView(ctx: Context) : View(ctx) {
     }
 
     /** 动态锁定：大框 = 检测到铭牌区域，条形按模板相对位置切分 */
-    fun setLockedBox(box: RectF?) {
-        val wasLocked = locked
-        locked = box != null
+    fun setLockedBox(box: RectF?, stable: Boolean = false) {
+        locked = stable
         plateBox = box
-        if (wasLocked != locked) invalidate()
         invalidate()
     }
 
@@ -93,8 +91,6 @@ class GuideOverlayView(ctx: Context) : View(ctx) {
                        big.left + rel1.right * big.width(), big.top + rel1.bottom * big.height())
         val r2 = RectF(big.left + rel2.left * big.width(), big.top + rel2.top * big.height(),
                        big.left + rel2.right * big.width(), big.top + rel2.bottom * big.height())
-        if (r1.height() < 36f) { val cy = r1.centerY(); r1.top = cy - 18f; r1.bottom = cy + 18f }
-        if (r2.height() < 36f) { val cy = r2.centerY(); r2.top = cy - 18f; r2.bottom = cy + 18f }
 
         // 压暗（大框外）
         paint.style = Paint.Style.FILL; paint.color = Color.argb(70, 0, 0, 0)

@@ -1,91 +1,64 @@
 package com.example.labelscan
 
-import android.graphics.Bitmap
-import android.graphics.ImageFormat
+import android.graphics.RectF
 import androidx.camera.core.ImageProxy
+import kotlin.math.abs
 
-/**
- * A 版实时检测：把帧转 Bitmap 后复用 PlateLocator.locate()（亮度范围+低饱和+连通域+宽高比+填充率）。
- * 注意：必须保留彩色（YUV→RGB），否则 PlateLocator 的"低饱和度"判断失效。
- */
-object PlateTracker {
-
-    data class Box(val left: Float, val top: Float, val right: Float, val bottom: Float) {
-        val width: Float get() = right - left
-        val height: Float get() = bottom - top
-        val cx: Float get() = (left + right) / 2f
-        val cy: Float get() = (top + bottom) / 2f
-    }
-
-    fun detect(frame: ImageProxy): Box? {
-        if (frame.format != ImageFormat.YUV_420_888) return null
-        val w = frame.width
-        val h = frame.height
-        if (w <= 0 || h <= 0) return null
-
-        // 缩小到 ~320 宽再做定位，保证实时性
-        val scale = 320f / maxOf(w, h)
-        val sw = (w * scale).toInt().coerceAtLeast(1)
-        val sh = (h * scale).toInt().coerceAtLeast(1)
-        if (sw < 16 || sh < 16) return null
-
-        val bmp = yuvToBitmap(frame, sw, sh) ?: return null
-        val quad = PlateLocator.locate(bmp)
-        if (quad != null) {
-            val xs = floatArrayOf(quad.tl.x, quad.tr.x, quad.br.x, quad.bl.x)
-            val ys = floatArrayOf(quad.tl.y, quad.tr.y, quad.br.y, quad.bl.y)
-            val minX = xs.min(); val maxX = xs.max()
-            val minY = ys.min(); val maxY = ys.max()
-            val bw = maxX - minX; val bh = maxY - minY
-            if (bw < sw * 0.08f || bh < sh * 0.08f) return null
-            return Box(minX / sw, minY / sh, maxX / sw, maxY / sh)
+class PlateTracker(frame: ImageProxy) {
+    private val crop = frame.cropRect
+    private val rotation = frame.imageInfo.rotationDegrees
+    private val swap = rotation % 180 != 0
+    val w = if (swap) crop.height() else crop.width()
+    val h = if (swap) crop.width() else crop.height()
+    val gray = ByteArray(w*h)
+    init {
+        val plane = frame.planes[0]
+        val buf = plane.buffer.duplicate()
+        val dx = plane.pixelStride; val dy = plane.rowStride
+        val start = buf.position() + crop.left*dx + crop.top*dy
+        val lastX = (crop.width()-1)*dx; val lastY = (crop.height()-1)*dy
+        val (base, step, row) = when(rotation) {
+            90 -> Triple(start+lastY, -dy, dx)
+            180 -> Triple(start+lastX+lastY, -dx, -dy)
+            270 -> Triple(start+lastX, dy, -dx)
+            else -> Triple(start, dx, dy)
         }
-        return null
+        for (y in 0 until h) {
+            var p = base+y*row
+            for (x in 0 until w) { gray[y*w+x] = buf.get(p); p += step }
+        }
     }
-
-    /** YUV_420_888 → ARGB Bitmap（下采样到 sw×sh），保留颜色信息 */
-    private fun yuvToBitmap(frame: ImageProxy, sw: Int, sh: Int): Bitmap? {
-        if (frame.planes.size < 3) return null
-        val yPlane = frame.planes[0]
-        val uPlane = frame.planes[1]
-        val vPlane = frame.planes[2]
-        val yBuf = yPlane.buffer
-        val uBuf = uPlane.buffer
-        val vBuf = vPlane.buffer
-        val w = frame.width
-        val h = frame.height
-        val stepX = w.toFloat() / sw
-        val stepY = h.toFloat() / sh
-        val pixels = IntArray(sw * sh)
-        for (y in 0 until sh) {
-            val fy = (y * stepY).toInt()
-            for (x in 0 until sw) {
-                val fx = (x * stepX).toInt()
-                val yIdx = fy * yPlane.rowStride + fx * yPlane.pixelStride
-                val yv = (yBuf.get(yIdx).toInt() and 0xff).toFloat()
-                // U/V 为 2x2 采样，取对应位置
-                val ux = fx / 2; val uy = fy / 2
-                val uIdx = uy * uPlane.rowStride + ux * uPlane.pixelStride
-                val vIdx = uy * vPlane.rowStride + ux * vPlane.pixelStride
-                val uv = (uBuf.get(uIdx).toInt() and 0xff) - 128f
-                val vv = (vBuf.get(vIdx).toInt() and 0xff) - 128f
-                // YUV → RGB (BT.601 近似)
-                val r = (yv + 1.402f * vv).toInt().coerceIn(0, 255)
-                val g = (yv - 0.344f * uv - 0.714f * vv).toInt().coerceIn(0, 255)
-                val b = (yv + 1.772f * uv).toInt().coerceIn(0, 255)
-                pixels[y * sw + x] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+    fun guide(): RectF {
+        val width = minOf(w*.80f, h*.76f*1000/514)
+        val dx = width/(2*w); val dy = width*.514f/(2*h)
+        return RectF(.5f-dx,.5f-dy,.5f+dx,.5f+dy)
+    }
+    fun sample(r: RectF, fields: List<Field>): ScanSample {
+        val signature = IntArray(32*12*2)
+        var score = 100
+        fields.forEachIndexed { i, f ->
+            val left = ((r.left+r.width()*f.u0)*w).toInt().coerceIn(1,w-2)
+            val right = ((r.left+r.width()*f.u1)*w).toInt().coerceIn(left+1,w-1)
+            val top = ((r.top+r.height()*f.v0)*h).toInt().coerceIn(0,h-1)
+            val bottom = ((r.top+r.height()*f.v1)*h).toInt().coerceIn(top+1,h)
+            var edges = 0; var columns = 0
+            for (x in left until right) {
+                var hits = 0
+                for (y in top until bottom) {
+                    val k = y*w+x
+                    val d = abs((gray[k+1].toInt() and 255)-(gray[k-1].toInt() and 255))
+                    if (d >= 32) hits++
+                }
+                if (hits >= 2) columns++
+                edges += hits
+            }
+            val quality = if (columns < 6 || bottom-top < 10) 0 else edges*1000/((right-left)*(bottom-top))
+            score = minOf(score,quality)
+            for(y in 0 until 12) for(x in 0 until 32) {
+                val p = (top+y*(bottom-top)/12)*w+left+x*(right-left)/32
+                signature[i*384+y*32+x] = gray[p].toInt() and 255
             }
         }
-        return Bitmap.createBitmap(pixels, sw, sh, Bitmap.Config.ARGB_8888)
-    }
-
-    /** 将帧坐标映射到竖屏预览（rotationDegrees = 需顺时针旋转角度）。 */
-    fun rotateToPortrait(box: Box, rotationDegrees: Int): Box {
-        return when (rotationDegrees) {
-            90 -> Box(1f - box.bottom, box.left, 1f - box.top, box.right)
-            180 -> Box(1f - box.right, 1f - box.bottom, 1f - box.left, 1f - box.top)
-            270 -> Box(box.top, 1f - box.right, box.bottom, 1f - box.left)
-            else -> box
-        }
+        return ScanSample(score,signature)
     }
 }

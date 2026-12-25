@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, focus-rebuild ]
   workflow_dispatch:
 
 jobs:
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleLocatorDebug assembleCvDebug --no-daemon --stacktrace 2>&1 | tee gradle_output.log
+          ./gradlew testLocatorDebugUnitTest testCvDebugUnitTest assembleLocatorDebug assembleCvDebug --no-daemon --stacktrace 2>&1 | tee gradle_output.log
 
       - name: Upload Gradle log
         if: failure()
