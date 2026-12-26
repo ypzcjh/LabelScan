@@ -21,24 +21,27 @@ fun doubleReadOk(full:Pair<String,Float>, enhanced:Pair<String,Float>, t:PlateTe
     full.first==enhanced.first && minOf(full.second,enhanced.second)>=.95f && t.matches(full.first,sn) &&
         (t.mode!=2 || Rules.fits(full.first,if(sn)t.numbers else t.models,1))
 
-// Accept a qualified majority across genuinely independent crop strategies.
+// Accept a qualified majority across independent crops. A leading printed
+// label may support an agreed value, but never substitutes for exact votes.
 fun consensus(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):Pair<String,Float>? {
-    fun normalize(raw:String):String {
+    fun exact(raw:String):String=raw.trim().uppercase().takeIf {t.matches(it,sn)}.orEmpty()
+    fun unlabeled(raw:String):String {
         val value=raw.trim().uppercase()
-        if(t.matches(value,sn))return value
+        if(exact(value).isNotEmpty())return ""
         val labels=if(sn)listOf("产品编号","产品编","品编号","品编","编号","序列号") else listOf("产品型号","型号","机型")
-        val stripped=labels.firstOrNull {value.startsWith(it)}?.let {value.drop(it.length).trim()}.orEmpty()
-        return stripped.takeIf {t.matches(it,sn)}.orEmpty()
+        return labels.firstOrNull {value.startsWith(it)}?.let {value.drop(it.length).trim()}
+            ?.takeIf {t.matches(it,sn)}.orEmpty()
     }
-    val groups=input.mapNotNull { (raw,score)->normalize(raw).takeIf(String::isNotEmpty)?.let {it to score} }.groupBy {it.first}
+    val groups=input.mapNotNull { (raw,score)->exact(raw).takeIf(String::isNotEmpty)?.let {it to score} }.groupBy {it.first}
     val winner=groups.entries.maxWithOrNull(compareBy<Map.Entry<String,List<Pair<String,Float>>>> {it.value.size}
-        .thenBy {t.matches(it.key,sn)}.thenBy {it.value.map {p->p.second}.average()}) ?: return null
+        .thenBy {it.value.map {p->p.second}.average()}) ?: return null
     val votes=winner.value.size
-    val score=winner.value.map {it.second}.average().toFloat()
-    val valid=t.matches(winner.key,sn)
     val high=winner.value.count {it.second>=.93f}
-    val qualifies=valid && score>=.93f && high>=2 && votes>=2 &&
-        (votes>=3 || input.size<=2) && (t.mode!=2 || Rules.fits(winner.key,if(sn)t.numbers else t.models,1))
+    val score=winner.value.map {it.second}.average().toFloat()
+    val support=input.count { (raw,s)->s>=.93f && unlabeled(raw)==winner.key }
+    val agrees=votes>=2 && high>=2 && score>=.93f &&
+        (if(input.size>=4)votes+support>=3 else true)
+    val qualifies=agrees && (t.mode!=2 || Rules.fits(winner.key,if(sn)t.numbers else t.models,1))
     return if(qualifies)winner.key to score else null
 }
 
