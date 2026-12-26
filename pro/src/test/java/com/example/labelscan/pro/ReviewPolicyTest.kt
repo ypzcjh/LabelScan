@@ -1,0 +1,24 @@
+package com.example.labelscan.pro
+import org.junit.Assert.*
+import org.junit.Test
+class ReviewPolicyTest {
+    val t=PlateTemplate.defaults()
+    val r=Reading("DYC-JQ25","C2438261226002",.99f,FloatArray(24))
+    @Test fun tiedReads(){
+        val short=r.serial.drop(1)
+        val options=listOf(short to .998f,r.serial to .990f,r.serial to .993f,short to .955f)
+        assertEquals(listOf(r.serial,short),ranked(options,t,true).map {it.first})
+        assertEquals(r.serial,ranked(options.reversed(),t,true).first().first)
+        assertEquals(r.serial,ranked(options.take(2),t.copy(serialPrefix="C"),true).first().first)
+    }
+    @Test fun missingIsNotInvented(){
+        val a=listOf("2438261226003" to .998f,"438261226003" to .994f,"438261226003" to .991f,"2438261226003" to .941f)
+        assertEquals("2438261226003",ranked(a,t.copy(serialPrefix="C"),true).first().first)
+        assertTrue(ranked(a,t,true).none {it.first.startsWith("C")})
+    }
+    @Test fun movementResetsClock(){
+        val gate=HoldGate();assertEquals(400,gate.remaining(r,100,400));assertEquals(200,gate.remaining(r,300,400))
+        val moved=r.copy(lines=FloatArray(24){.025f});assertEquals(400,gate.remaining(moved,500,400));assertEquals(0,gate.remaining(moved,900,400))
+        assertEquals(400,gate.remaining(moved.copy(clear=false),950,400));assertEquals(400,gate.remaining(moved,1000,400));assertEquals(0,gate.remaining(r,1200,0))
+    }
+}

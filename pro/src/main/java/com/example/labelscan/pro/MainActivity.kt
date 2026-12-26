@@ -133,7 +133,9 @@ class MainActivity : ComponentActivity() {
                     Row {for(i in 1..5) Box(Modifier.weight(1f).height(48.dp).background(if(i==c.frames)mint else panel).clickable {c.configure(i,c.interval)},contentAlignment=Alignment.Center){Text("$i",color=if(i==c.frames)ink else Color.White)}}
                     Text("最短间隔（毫秒）",Modifier.padding(top=12.dp))
                     Row {for(i in listOf(100,150,200,240,300))Box(Modifier.weight(1f).height(48.dp).background(if(i==c.interval)mint else panel).clickable {c.configure(c.frames,i)},contentAlignment=Alignment.Center){Text("$i",color=if(i==c.interval)ink else Color.White,fontSize=13.sp)}}
-                    Text("设置自动记忆。次数只控制预览触发，成片冲突仍需复核。",fontSize=13.sp)
+                    Text("稳定时间（毫秒）",Modifier.padding(top=12.dp))
+                    Row {for(i in listOf(0,200,400,600,800))Box(Modifier.weight(1f).height(48.dp).background(if(i==c.hold)mint else panel).clickable {c.setHoldTime(i)},contentAlignment=Alignment.Center){Text(if(i==0)"立即" else "$i",color=if(i==c.hold)ink else Color.White,fontSize=13.sp)}}
+                    Text("稳定时间与帧数同时计算。移动、失焦或读数变化后重新计时。",fontSize=13.sp)
                     HorizontalDivider(Modifier.padding(vertical=12.dp))
                     Text(c.engineStatus,color=mint)
                     Text("${android.os.Build.MODEL} · ${c.af} · ${ratio(c.zoom)}")
@@ -237,6 +239,12 @@ class MainActivity : ComponentActivity() {
                     }
                     OutlinedTextField(c.model,{c.model=it.uppercase()},Modifier.fillMaxWidth(),label={Text("型号")},singleLine=true,enabled=!c.busy)
                     OutlinedTextField(c.serial,{c.serial=it.uppercase()},Modifier.fillMaxWidth(),label={Text("产品编号")},singleLine=true,enabled=!c.busy)
+                    c.choices.forEachIndexed { i,items->if(items.size>1){
+                        Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically){
+                            Text(if(i==0)"型号候选" else "编号候选",fontSize=12.sp)
+                            items.forEach {value->TextButton(enabled=!c.busy,onClick={if(i==0)c.model=value else c.serial=value}){Text(value,color=if(value==(if(i==0)c.model else c.serial))mint else Color.White)}}
+                        }
+                    }}
                     Row(Modifier.fillMaxWidth().padding(vertical=12.dp),horizontalArrangement=Arrangement.SpaceEvenly) {
                         if(c.reviewing.isNotEmpty()){
                             var ask by remember {mutableStateOf(false)}
@@ -286,7 +294,7 @@ class MainActivity : ComponentActivity() {
                     if(!legal)Text("型号至少3位，编号至少5位并含数字。仅支持字母、数字和 . / _ -",color=Color.Yellow)
                 }
             },confirmButton={TextButton(onClick={rules=false},enabled=legal){Text("完成")}})
-            Text("先调大框，再框住文字。拖动移位，滑条调大小。改名另存。",fontSize=12.sp,color=dim)
+            Text("大框贴合表格四边，两个小框留足首尾。拖动移位，滑条调大小。",fontSize=12.sp,color=dim)
             Row{listOf("铭牌","型号","编号").forEachIndexed { i,s -> TextButton(onClick={active=i}){Text(if(i==active)"● $s" else s)} }}
             Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center){
             Box(Modifier.aspectRatio(ratio).background(Color.Black)){
@@ -328,7 +336,7 @@ class MainActivity : ComponentActivity() {
         if(lines!=null){
             for(k in 0..2) for(i in 0..3){
                 fun pt(j:Int):Offset {val a=k*8+2*(j%4);return Offset(lines[a]*size.width,lines[a+1]*size.height)}
-                drawLine(if(c.stable==c.frames) mint else if(k==0) Color(0xff65b8ff) else Color(0xffffcb68),pt(i),pt(i+1),if(k==0) stroke else stroke*.65f)
+                drawLine(if(c.stable==c.frames && c.remaining==0) mint else if(k==0) Color(0xff65b8ff) else Color(0xffffcb68),pt(i),pt(i+1),if(k==0) stroke else stroke*.65f)
             }
         } else if(c.activeTemplate.id!="default") {
             c.activeTemplate.boxes(size.width/size.height).forEachIndexed { i,r->

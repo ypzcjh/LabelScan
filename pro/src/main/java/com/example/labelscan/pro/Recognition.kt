@@ -10,7 +10,8 @@ import org.opencv.core.*
 import org.opencv.imgproc.Imgproc as CV
 import kotlin.math.*
 
-data class Reading(val model:String,val serial:String,val score:Float,val lines:FloatArray,val crop:Bitmap?=null,val verified:Boolean=false,val proof:Bitmap?=null)
+data class Reading(val model:String,val serial:String,val score:Float,val lines:FloatArray,val crop:Bitmap?=null,val verified:Boolean=false,val proof:Bitmap?=null,
+    val options:List<List<String>> = emptyList(),val clear:Boolean=true,val tracked:Boolean=true)
 
 private class Memory:AutoCloseable {
     val mats=ArrayList<Mat>()
@@ -63,7 +64,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
     }
     // Locate a row of tall glyphs. Keep internal punctuation and fall back on sparse rows.
     private fun isolate(src:Mat,box:Rect,mem:Memory):Mat {
-        val dx=max(2,box.height/3);val dy=max(1,box.height/10)
+        val dx=max(3,box.height);val dy=max(2,box.height/10)
         val x=max(0,box.x-dx);val y=max(0,box.y-dy)
         val roi=mem.keep(src.submat(y,min(src.rows(),box.y+box.height+dy),x,min(src.cols(),box.x+box.width+dx)))
         fun fallback()=mem.keep(src.submat(box))
@@ -78,23 +79,49 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val tall=parts.filter {it[3]>=h*.72 && it[3]<=h*1.32}
         if(tall.size<3)return fallback()
         val baseline=tall.map {it[1]+it[3]}.sorted()[tall.size/2]
-        val row=tall.filter {abs(it[1]+it[3]-baseline)<=h*.24}
+        val row=tall.filter {abs(it[1]+it[3]-baseline)<=h*.24 && it[3]>=box.height*.46}
         if(row.size<3)return fallback()
         val pad=max(2,h/7)
         val start=row.minOf {it[0]};val finish=row.maxOf {it[0]+it[2]}
-        val gap=start-(box.x-x)
-        val left=max(0,start-(if(gap>h*.55)max(pad,(h*.43).roundToInt()) else pad))
-        val right=min(roi.cols(),finish+pad)
-        if(gap>h*.55 && right-left>=box.width*.42){
-            return mem.keep(src.submat(box.y,box.y+box.height,x+left,min(src.cols(),x+right+2)))
-        }
+        val left=max(0,start-pad);val right=min(roi.cols(),finish+pad)
         val top=max(0,row.minOf {it[1]}-pad);val bottom=min(roi.rows(),row.maxOf {it[1]+it[3]}+pad)
         return if(right-left<box.width*.42)fallback() else mem.keep(roi.submat(top,bottom,left,right))
     }
     private fun scan(src:Mat,still:Boolean,early:((String,String)->Unit)?=null):Reading? = Memory().use { m ->
         val profile=template
-        fun readFields(image:Mat,ma:Rect,sb:Rect,lines:FloatArray,crop:Bitmap?):Reading? {
-            val a=isolate(image,ma,m);val b=isolate(image,sb,m)
+        fun readFields(image:Mat,ma:Rect,sb:Rect,lines:FloatArray,crop:Bitmap?,tracked:Boolean=true):Reading? {
+            val options=mutableListOf<List<String>>()
+            var clear=true
+            val regions=mutableListOf<Pair<Rect,Rect>>()
+            val inkMask=m.mat();CV.threshold(image,inkMask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
+            fun protect(box:Rect):Mat {
+                val row=isolate(image,box,m)
+                val offset=Point();row.locateROI(Size(),offset)
+                var x=offset.x.toInt();var y=offset.y.toInt();var right=x+row.cols();var bottom=y+row.rows()
+                val mask=inkMask
+                val dx=max(2,box.height/2);val dy=max(2,box.height/6)
+                // Search for clean margins, but do not follow a table rule indefinitely.
+                fun ink(l:Int,t:Int,r:Int,b:Int):Boolean {
+                    val band=mask.submat(t,b,l,r)
+                    return try { val n=Core.countNonZero(band);n>=2 && n<band.total()*.84 } finally {band.release()}
+                }
+                val lo=max(0,x-dx);val hi=min(image.cols(),right+dx)
+                val up=max(0,y-dy);val down=min(image.rows(),bottom+dy)
+                while(x>lo && ink(x,y,min(x+2,right),bottom))x--
+                while(right<hi && ink(max(x,right-2),y,right,bottom))right++
+                while(y>up && ink(x,y,right,min(y+2,bottom)))y--
+                while(bottom<down && ink(x,max(y,bottom-2),right,bottom))bottom++
+                if(ink(x,y,x+1,bottom)||ink(right-1,y,right,bottom)||ink(x,y,right,y+1)||ink(x,bottom-1,right,bottom))clear=false
+                val pad=max(2,box.height/18)
+                x=max(0,x-pad);right=min(image.cols(),right+pad)
+                val corrected=Rect(x,y,right-x,bottom-y);regions.add(box to corrected)
+                val result=m.keep(image.submat(corrected))
+                val lap=m.mat();CV.Laplacian(result,lap,CvType.CV_32F)
+                val avg=m.keep(MatOfDouble());val dev=m.keep(MatOfDouble());Core.meanStdDev(lap,avg,dev)
+                if(dev.toArray()[0]<5.0)clear=false
+                return result
+            }
+            val a=protect(ma);val b=protect(sb)
             val attempts=mutableListOf<Pair<String,Bitmap>>()
             fun runField(sn:Boolean,label:String,mat:Mat,scale:Double):Pair<String,Float>{
                 var input:Bitmap?=null
@@ -109,31 +136,49 @@ class Recognition(private val ctx:Context):AutoCloseable {
             }
             val first=runField(false,"主体",a,1.5);val second=runField(true,"主体",b,1.5)
             early?.invoke(first.first,second.first)
-            var safe=still
+            var safe=still && clear && tracked
             fun checkField(sn:Boolean,box:Rect,field:Mat,one:Pair<String,Float>):Pair<String,Float> {
                 val valid=profile.matches(one.first,sn)
-                if(!still)return one
+                if(!still){
+                    if(valid || profile.id=="default")return one
+                    val full=runField(sn,"全框",m.keep(image.submat(box)),1.35)
+                    return if(profile.matches(full.first,sn))full else one
+                }
                 val frequent=learning.getInt("${profile.id}:$sn",0)>=2
                 val whole=m.keep(image.submat(box))
                 val other=runField(sn,"全框",whole,1.35)
                 val disagree=other.first!=one.first
                 val weak=!valid || disagree || other.second<.95f || one.second<.95f
                 if(weak || (profile.mode==2 && !Rules.fits(one.first,if(sn)profile.numbers else profile.models,1)))safe=false
-                if(!weak && !frequent)return one
+                if(!weak && !frequent && clear){options.add(listOf(one.first));return one}
                 val enhanced=m.mat();CV.equalizeHist(whole,enhanced)
                 val third=runField(sn,"增强",enhanced,1.5)
-                val fourth=runField(sn,"原比例",field,1.0)
+                val margin=max(3,box.height*2/3)
+                val wider=m.keep(image.submat(box.y,box.y+box.height,max(0,box.x-margin),min(image.cols(),box.x+box.width+margin/2)))
+                val fourth=runField(sn,"扩边",wider,1.5)
                 val results=listOf(one,other,third,fourth)
                 if(results.any {it.first!=one.first})safe=false
-                val group=results.filter {profile.matches(it.first,sn)}.groupBy {it.first}.values.maxByOrNull {it.size}
-                return if(group!=null && group.size>=3)group.first() else one
+                val order=ranked(results,profile,sn)
+                options.add(order.map {it.first})
+                return order.firstOrNull()?:one
             }
             val model=checkField(false,ma,a,first);val serial=checkField(true,sb,b,second)
             val ok=profile.matches(model.first,false) && profile.matches(serial.first,true)
-            if(!still && !ok && profile.id!="default")return null
-            return Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,safe && ok,if(still)proofSheet(attempts) else null)
+            if(!still && !ok && profile.id!="default")clear=false
+            if(still){
+                val scale=min(1.0,800.0/image.cols());val small=m.mat()
+                CV.resize(image,small,Size(),scale,scale);val overlay=m.mat();CV.cvtColor(small,overlay,CV.COLOR_GRAY2RGBA)
+                for((old,new) in regions){
+                    fun mark(r:Rect,color:Scalar){CV.rectangle(overlay,Point(r.x*scale,r.y*scale),Point((r.x+r.width)*scale,(r.y+r.height)*scale),color,2)}
+                    mark(old,Scalar(255.0,176.0,50.0,255.0));mark(new,Scalar(20.0,220.0,165.0,255.0))
+                }
+                val sample=Bitmap.createBitmap(overlay.cols(),overlay.rows(),Bitmap.Config.ARGB_8888);Utils.matToBitmap(overlay,sample)
+                attempts.add(0,"橙：初始框  绿：保护后 · ${if(tracked)"已定位" else "固定框回退"}" to sample)
+            }
+            return Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,safe && ok,if(still)proofSheet(attempts) else null,options,clear,tracked)
         }
-        if(profile.id!="default") {
+        fun fallback():Reading? {
+            if(profile.id=="default")return null
             val boxes=profile.boxes(src.cols().toFloat()/src.rows())
             fun region(r:NormRect):Rect {
                 val x=(r.x*src.cols()).toInt().coerceIn(0,src.cols()-1)
@@ -141,10 +186,10 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 return Rect(x,y,(r.w*src.cols()).roundToInt().coerceIn(1,src.cols()-x),(r.h*src.rows()).roundToInt().coerceIn(1,src.rows()-y))
             }
             val a=region(boxes[1]);val b=region(boxes[2])
-            if(min(a.height,b.height)<8)return@use null
+            if(min(a.height,b.height)<8)return null
             val lines=boxes.flatMap { r->listOf(r.x,r.y,r.x+r.w,r.y,r.x+r.w,r.y+r.h,r.x,r.y+r.h) }.toFloatArray()
             val crop=if(still){val p=m.keep(src.submat(region(boxes[0])));Bitmap.createBitmap(p.cols(),p.rows(),Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(p,it) }}else null
-            return@use readFields(src,a,b,lines,crop)
+            return readFields(src,a,b,lines,crop,false)
         }
         val scale=720.0/src.cols();val small=m.mat()
         CV.resize(src,small,Size(720.0,round(src.rows()*scale)),0.0,0.0,CV.INTER_AREA)
@@ -155,6 +200,8 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val dst=m.keep(MatOfPoint2f(Point(),Point(999.0,0.0),Point(999.0,459.0),Point(0.0,459.0)))
         val candidate=m.mat();val dark=m.mat();val values=ByteArray(460000)
         var best=0.0; var chosen:Array<Point>?=null
+        var near=Double.MAX_VALUE;var alternative:Array<Point>?=null
+        val guide=profile.boxes(src.cols().toFloat()/src.rows())[0]
         for(mask in listOf(edge,adaptive)) {
             CV.morphologyEx(mask,mask,CV.MORPH_CLOSE,kernel)
             val contours=ArrayList<MatOfPoint>()
@@ -169,7 +216,16 @@ class Recognition(private val ctx:Context):AutoCloseable {
                     val dir=if(points[(first+1)%4].x>points[(first+3)%4].x) 1 else -1
                     val corners=Array(4){points[(first+it*dir+4)%4]}
                     val lengths=DoubleArray(4){ val a=corners[it];val b=corners[(it+1)%4];hypot(a.x-b.x,a.y-b.y) }
-                    if((lengths[0]+lengths[2])/(lengths[1]+lengths[3]) !in 1.55..2.65) continue
+                    val aspect=(lengths[0]+lengths[2])/(lengths[1]+lengths[3])
+                    if(profile.id!="default"){
+                        val error=corners.indices.maxOf {i->
+                            hypot((corners[i].x/small.cols()-guide.x)/guide.w-(if(i==1||i==2)1 else 0),
+                                (corners[i].y/small.rows()-guide.y)/guide.h-(if(i>=2)1 else 0))
+                        }
+                        if(error<.29 && error<near){near=error;alternative=corners}
+                        if(error>.45)continue
+                    }
+                    if(aspect !in 1.55..2.65) continue
                     val t=m.keep(CV.getPerspectiveTransform(m.keep(MatOfPoint2f(*corners)),dst))
                     CV.warpPerspective(small,candidate,t,Size(1000.0,460.0));CV.adaptiveThreshold(candidate,dark,255.0,0,1,31,12.0)
                     dark.get(0,0,values)
@@ -182,32 +238,18 @@ class Recognition(private val ctx:Context):AutoCloseable {
             } finally { contours.forEach { it.release() } }
             if(best>4.8) break
         }
-        val corners=chosen ?: return@use null
-        if(best<3.05) return@use null
+        val corners=(if(best>=3.05)chosen else alternative) ?: return@use fallback()
         val original=m.keep(MatOfPoint2f(*corners.map { Point(it.x/scale,it.y/scale) }.toTypedArray()))
         val t=m.keep(CV.getPerspectiveTransform(original,dst));val plate=m.mat()
         CV.warpPerspective(src,plate,t,Size(1000.0,460.0))
-        fun field(box:Rect):Rect {
-            val x=box.x;val y=box.y;val h=box.height
-            val region=m.keep(plate.submat(box))
-            val mask=m.mat();val stats=m.mat()
-            CV.threshold(region,mask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
-            val n=CV.connectedComponentsWithStats(mask,m.mat(),stats,m.mat())
-            val parts=(1 until n).map { i -> IntArray(5).also { stats.get(i,0,it);it[0]+=x } }
-            val median=parts.filter { it[0] in 640..919 && it[3]>=20 && it[4]>=55 }.map{it[3]}.sorted()
-            val threshold=if(median.isEmpty())40.0 else median[median.size/2]*.72
-            val start=parts.filter { it[3]>=threshold && it[4]>=60 && it[2]>=5 }.minOfOrNull { it[0] }
-            val left=if(start==null || start>640) x else max(x,start-9)
-            return Rect(left,y,max(1,x+box.width-left),h)
-        }
-        val selected=template
+        val selected=profile
         fun rect(r:NormRect):Rect {
             val c=r.clamp();val x=(c.x*1000).toInt().coerceIn(0,998);val y=(c.y*460).toInt().coerceIn(0,458)
             val w=(c.w*1000).toInt().coerceIn(1,1000-x);val h=(c.h*460).toInt().coerceIn(1,460-y)
             return Rect(x,y,w,h)
         }
         val modelBox=rect(selected.model);val serialBox=rect(selected.serial)
-        val boxes=listOf(rect(selected.plate),field(modelBox),field(serialBox))
+        val boxes=listOf(Rect(0,0,999,459),modelBox,serialBox)
         val coords=m.keep(MatOfPoint2f(*boxes.flatMap { listOf(it.tl(),Point(it.br().x,it.tl().y),it.br(),Point(it.tl().x,it.br().y)) }.toTypedArray()))
         val mapped=m.keep(MatOfPoint2f());Core.perspectiveTransform(coords,mapped,m.keep(t.inv()))
         val lines=mapped.toArray().flatMap { listOf((it.x/src.cols()).toFloat(),(it.y/src.rows()).toFloat()) }.toFloatArray()
