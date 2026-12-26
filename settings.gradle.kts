@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "LabelScan"
-include(":app")
+include(":app", ":pro")
