@@ -10,7 +10,7 @@ import org.opencv.core.*
 import org.opencv.imgproc.Imgproc as CV
 import kotlin.math.*
 
-data class Reading(val model:String,val serial:String,val score:Float,val lines:FloatArray,val crop:Bitmap?=null)
+data class Reading(val model:String,val serial:String,val score:Float,val lines:FloatArray,val crop:Bitmap?=null,val verified:Boolean=false)
 
 private class Memory:AutoCloseable {
     val mats=ArrayList<Mat>()
@@ -91,19 +91,36 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val original=m.keep(MatOfPoint2f(*corners.map { Point(it.x/scale,it.y/scale) }.toTypedArray()))
         val t=m.keep(CV.getPerspectiveTransform(original,dst));val plate=m.mat()
         CV.warpPerspective(src,plate,t,Size(1000.0,460.0))
-        val boxes=listOf(Rect(0,0,999,459),Rect(515,154,450,84),Rect(554,275,418,80))
+        fun field(x:Int,y:Int,h:Int):Rect {
+            val region=m.keep(plate.submat(Rect(x,y,982-x,h)))
+            val mask=m.mat();val stats=m.mat()
+            CV.threshold(region,mask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
+            val n=CV.connectedComponentsWithStats(mask,m.mat(),stats,m.mat())
+            val parts=(1 until n).map { i -> IntArray(5).also { stats.get(i,0,it);it[0]+=x } }
+            val median=parts.filter { it[0] in 640..919 && it[3]>=20 && it[4]>=55 }.map{it[3]}.sorted()
+            val threshold=if(median.isEmpty())40.0 else median[median.size/2]*.72
+            val start=parts.filter { it[3]>=threshold && it[4]>=60 && it[2]>=5 }.minOfOrNull { it[0] }
+            val left=if(start==null || start>640) x else max(x,start-9)
+            return Rect(left,y,982-left,h)
+        }
+        val boxes=listOf(Rect(0,0,999,459),field(510,154,84),field(550,275,80))
         val coords=m.keep(MatOfPoint2f(*boxes.flatMap { listOf(it.tl(),Point(it.br().x,it.tl().y),it.br(),Point(it.tl().x,it.br().y)) }.toTypedArray()))
         val mapped=m.keep(MatOfPoint2f());Core.perspectiveTransform(coords,mapped,m.keep(t.inv()))
         val lines=mapped.toArray().flatMap { listOf((it.x/src.cols()).toFloat(),(it.y/src.rows()).toFloat()) }.toFloatArray()
         val model=recognize(m.keep(plate.submat(boxes[1])))
         val serial=recognize(m.keep(plate.submat(boxes[2])))
+        val verified=if(still && Vote.valid(model.first,serial.first)) {
+            val a=recognize(m.keep(plate.submat(boxes[1])),1.35)
+            val b=recognize(m.keep(plate.submat(boxes[2])),1.35)
+            a.first==model.first && b.first==serial.first && min(a.second,b.second)>=.95f
+        } else false
         val crop=if(still) Bitmap.createBitmap(1000,460,Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(plate,it) } else null
-        Reading(model.first,serial.first,min(model.second,serial.second),lines,crop)
+        Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,verified)
     }
-    private fun recognize(field:Mat):Pair<String,Float> = Memory().use { m ->
+    private fun recognize(field:Mat,ratio:Double=1.5):Pair<String,Float> = Memory().use { m ->
         val norm=m.mat();Core.normalize(field,norm,0.0,255.0,Core.NORM_MINMAX)
         val padded=m.mat();Core.copyMakeBorder(norm,padded,6,6,7,7,Core.BORDER_CONSTANT,Scalar(255.0))
-        val w=round(72.0*padded.cols()/padded.rows()).toInt();val resized=m.mat()
+        val w=round(48.0*ratio*padded.cols()/padded.rows()).toInt();val resized=m.mat()
         CV.resize(padded,resized,Size(w.toDouble(),48.0));val bytes=ByteArray(w*48);resized.get(0,0,bytes)
         val input=FloatArray(bytes.size*3){(bytes[it%bytes.size].toInt() and 255)/127.5f-1f}
         val s=session.value

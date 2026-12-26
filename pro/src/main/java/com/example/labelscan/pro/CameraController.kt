@@ -73,13 +73,97 @@ class CameraController(private val host: ComponentActivity) {
     private var expected:Reading?=null
     private var blocked:String?=null
     private var missing=0
+    private val pending=host.getSharedPreferences("pending",0)
+    var waiting by mutableIntStateOf(pending.all.size)
+    var reviewing by mutableStateOf("")
+    private val queue=java.util.ArrayDeque<android.net.Uri>()
+    private var batch=false
+    private var total=0
+    private var duplicates=0
+    private var errors=0
+    private var before=0
+    private var queuedBefore=0
+    private var uncertain=0
+    private var lastBox:FloatArray?=null
+    private var lastNotice=0L
+    private fun notifyUser(text:String){
+        lastNotice=SystemClock.elapsedRealtime();hint=text
+        android.widget.Toast.makeText(host,text,android.widget.Toast.LENGTH_SHORT).show()
+    }
+    fun sheet(uri:android.net.Uri){
+        val data=rows.reversed().map { it.split("  |  ") }
+        io.execute {
+            val ok=runCatching { requireNotNull(host.contentResolver.openOutputStream(uri)).use { XlsxWriter.write4(it,listOf("时间","型号","产品编号"),data) } }.isSuccess
+            main.execute { notifyUser(if(ok) "已导出 ${data.size} 条" else "导出失败") }
+        }
+    }
+    fun checkNext(){
+        val key=pending.all.keys.minOrNull()?:return
+        val paths=File(host.filesDir,key)
+        val info=pending.getString(key,"").orEmpty().split("|")
+        running=false;pauseScan(true);busy=true
+        io.execute {
+            val bmp=BitmapFactory.decodeFile(paths.path)
+            main.execute {
+                busy=false;reviewing=key;review=bmp?:Bitmap.createBitmap(10,10,Bitmap.Config.ARGB_8888)
+                model=info.getOrNull(0).orEmpty();serial=info.getOrNull(1).orEmpty();photoSize="待核对 $waiting";note=info.getOrNull(2).orEmpty()
+            }
+        }
+    }
+    private fun removePending(){
+        if(reviewing.isNotEmpty()){
+            pending.edit().remove(reviewing).apply();File(host.filesDir,reviewing).delete();reviewing="";waiting=pending.all.size
+        }
+    }
+    fun skipPending(){removePending();retake();if(waiting>0)checkNext()}
+    fun albums(list:List<android.net.Uri>){
+        if(list.isEmpty()||busy)return
+        running=false;queue.addAll(list);total=list.size;batch=total>1;duplicates=0;errors=0;before=rows.size;queuedBefore=waiting;nextPhoto()
+    }
+    private fun nextPhoto(){
+        val uri=queue.pollFirst()
+        if(uri!=null){album(uri);hint="批量识别 ${total-queue.size}/$total";return}
+        batch=false;paused=false;busy=false
+        notifyUser("新增 ${rows.size-before} · 重复 $duplicates · 待核 ${waiting-queuedBefore} · 失败 $errors")
+    }
+    private fun batchResult(bmp:Bitmap,r:Reading?,out:File,imported:Boolean){
+        val prev=expected;val m=r?.model.orEmpty();val n=r?.serial.orEmpty()
+        val match=imported || (prev!=null && prev.model==m && prev.serial==n && prev.score>=.90f)
+        val autoSave=match && r!=null && r.verified && r.score>=.95f && Vote.valid(m,n)
+        val reason=when{r==null->"未定位表格，请核对";!match->"预览和成片不一致";else->"请核对字符及首尾"}
+        val key="pending-${java.util.UUID.randomUUID()}.jpg"
+        busy=true
+        io.execute {
+            val outcome=runCatching {
+                if(autoSave && records.contains(n)) "重复，已跳过"
+                else if(autoSave){
+                    val row=java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date())+"  |  $m  |  $n"
+                    check(records.edit().putString(n,row).commit());"已保存"
+                }else{
+                    File(host.filesDir,key).outputStream().use {check((r?.crop?:bmp).compress(Bitmap.CompressFormat.JPEG,94,it))}
+                    check(pending.edit().putString(key,"${m.replace("|","")}|${n.replace("|","")}|$reason").commit());"待核对"
+                }
+            }.getOrDefault("写入失败")
+            main.execute {
+                if(outcome=="已保存")rows=records.all.values.filterIsInstance<String>().sortedDescending()
+                if(outcome=="重复，已跳过")duplicates++
+                if(outcome=="写入失败")errors++
+                waiting=pending.all.size;blocked=prev?.serial;expected=null;busy=false;reset()
+                if(imported)nextPhoto() else {
+                    paused=false
+                    if(outcome=="写入失败"){running=false;review=bmp;file=out;model=m;serial=n;note=outcome}
+                    else {out.delete();view?.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);notifyUser("$outcome $n · 请换下一块")}
+                }
+            }
+        }
+    }
     private var analysis:androidx.camera.core.ImageAnalysis?=null
     @Volatile private var seq=0
     @Volatile private var paused=false
     private var last=0L
-    private fun clearLive(){ seq++;vote.reset();stable=0;live=null;message="对准完整铭牌表格" }
+    private fun clearLive(){ seq++;vote.reset();uncertain=0;lastBox=null;stable=0;live=null;message="对准完整铭牌表格" }
     fun pauseScan(value:Boolean){paused=value;clearLive()}
-    fun toggle(){running=!running;clearLive();blocked=null}
+    fun toggle(){running=!running;clearLive();blocked=null;hint=if(running)"连扫中 · 对准即可，无需按快门" else defaultHint}
     private fun analyze(image:androidx.camera.core.ImageProxy){
         val id=seq
         try {
@@ -97,19 +181,25 @@ class CameraController(private val host: ComponentActivity) {
             val r=engine.frame(pixels,w,h,image.imageInfo.rotationDegrees)
             main.execute {
                 if(id!=seq || paused || !ready || busy || history || review!=null || host.isDestroyed || !host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@execute
+                if(running && now-lastNotice>2400 && !policy.pending && !locked)hint="连扫中 · 对准即可，无需按快门"
                 live=r
                 if(r==null){missing++;if(missing>=3)blocked=null}else missing=0
                 val ok=vote.accept(if(policy.pending || afScanning || afMiss) null else r,now)
                 stable=vote.count
                 message=when {
                     r==null -> "请让表格四边完整入镜"
-                    blocked==r.serial -> "已记录此编号，请换下一块"
+                    blocked==r.serial -> "已处理，换下一块"
                     afScanning || afMiss -> "等待镜头合焦"
-                    r.score<.9f || !Vote.valid(r.model,r.serial) -> "请靠近或手拍复核"
+                    r.score<.9f || !Vote.valid(r.model,r.serial) -> if(running) "保持稳定，将转入待核" else "请靠近或手拍复核"
                     ok -> "连续三次一致"
                     else -> "读数核验 $stable/3"
                 }
-                if(r!=null && running && ok && blocked!=r.serial && !waitAf){expected=r;capture()}
+                val old=lastBox
+                uncertain=if(r!=null && old!=null && !policy.pending && !afScanning && !afMiss && (0..7).all {k->kotlin.math.abs(r.lines[k]-old[k])<.035f}) uncertain+1 else 0
+                lastBox=r?.lines
+                if(r!=null && running && (ok || uncertain>=5) && blocked!=r.serial && !waitAf){
+                    expected=if(ok)r else r.copy(score=0f);capture()
+                }
             }
         } catch(e:Throwable){main.execute { if(id==seq){clearLive();message="预览识别异常：${e.javaClass.simpleName}"} }}
         finally { image.close() }
@@ -120,7 +210,7 @@ class CameraController(private val host: ComponentActivity) {
         io.execute {
             val out=File(host.cacheDir,"import-${System.currentTimeMillis()}.img")
             runCatching { requireNotNull(host.contentResolver.openInputStream(uri)).use { input->out.outputStream().use { input.copyTo(it) } }; decode(out,true) }
-                .onFailure {main.execute {busy=false;paused=false;hint="读取照片失败"}}
+                .onFailure {main.execute {busy=false;paused=false;errors++;if(batch)nextPhoto() else hint="读取照片失败"}}
         }
     }
     fun confirm(){
@@ -133,7 +223,7 @@ class CameraController(private val host: ComponentActivity) {
             val saved=records.edit().putString(n,row).commit()
             main.execute {
                 busy=false
-                if(saved){rows=records.all.values.filterIsInstance<String>().sortedDescending();blocked=expected?.serial?:n;retake();android.widget.Toast.makeText(host,"已保存 $n",android.widget.Toast.LENGTH_SHORT).show()}
+                if(saved){rows=records.all.values.filterIsInstance<String>().sortedDescending();blocked=expected?.serial?:n;val follow=reviewing.isNotEmpty();removePending();retake();if(follow&&waiting>0)checkNext();android.widget.Toast.makeText(host,"已保存 $n",android.widget.Toast.LENGTH_SHORT).show()}
                 else note="保存失败，请检查存储空间"
             }
         }
@@ -285,7 +375,7 @@ class CameraController(private val host: ComponentActivity) {
             override fun onError(e: ImageCaptureException) { paused=false;expected=null;busy = false; hint = "拍摄失败：${e.message}" }
             override fun onImageSaved(results: ImageCapture.OutputFileResults) {
                 if (host.isDestroyed) return
-                if (flash) camera?.cameraControl?.enableTorch(false)
+                if (flash && !running) camera?.cameraControl?.enableTorch(false)
                 io.execute { decode(out,false) }
             }
         })
@@ -308,6 +398,7 @@ class CameraController(private val host: ComponentActivity) {
             if(host.isDestroyed)return@execute
             busy=false;reset()
             result.onSuccess { (bmp,size) ->
+                if(batch || expected!=null){batchResult(bmp,ocr.getOrNull(),out,imported);return@execute}
                 review=bmp;photoSize=size;file=if(imported)null else out
                 val r=ocr.getOrNull();val prev=expected
                 detail=r?.crop;model=r?.model.orEmpty();serial=r?.serial.orEmpty()
@@ -319,11 +410,11 @@ class CameraController(private val host: ComponentActivity) {
                     prev!=null -> "三帧与成片一致，请核对后保存"
                     else -> "请核对字母、连字符和前导零"
                 }
-            }.onFailure { paused=false;expected=null;hint="照片解码失败" }
+            }.onFailure { paused=false;expected=null;errors++;if(batch)nextPhoto() else hint="照片解码失败" }
         }
         if(imported)out.delete()
     }
-    fun retake() { if (!busy) { review = null; detail=null; file?.delete(); file = null;expected=null; reset();paused=false } }
+    fun retake() { if (!busy) { reviewing="";review = null; detail=null; file?.delete(); file = null;expected=null; reset();paused=false } }
     fun export(uri: android.net.Uri) {
         val source = file ?: return
         busy = true

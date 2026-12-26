@@ -7,11 +7,12 @@ android {
     namespace = "com.example.labelscan.pro"
     compileSdk = 35
     defaultConfig {
-        applicationId = "com.example.labelscan.pro"
+        applicationId = "com.example.labelscan.pro.batch"
+        ndk { abiFilters += "arm64-v8a" }
         minSdk = 26
         targetSdk = 34
-        versionCode = 303
-        versionName = "3.0.3"
+        versionCode = 304
+        versionName = "3.0.4"
     }
     buildFeatures { compose = true }
     compileOptions {
