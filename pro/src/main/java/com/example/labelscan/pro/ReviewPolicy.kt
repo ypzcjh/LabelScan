@@ -21,6 +21,27 @@ fun doubleReadOk(full:Pair<String,Float>, enhanced:Pair<String,Float>, t:PlateTe
     full.first==enhanced.first && minOf(full.second,enhanced.second)>=.95f && t.matches(full.first,sn) &&
         (t.mode!=2 || Rules.fits(full.first,if(sn)t.numbers else t.models,1))
 
+// Accept a qualified majority across genuinely independent crop strategies.
+fun consensus(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):Pair<String,Float>? {
+    fun normalize(raw:String):String {
+        val value=raw.trim().uppercase()
+        if(t.matches(value,sn))return value
+        val labels=if(sn)listOf("产品编号","产品编","品编号","品编","编号","序列号") else listOf("产品型号","型号","机型")
+        val stripped=labels.firstOrNull {value.startsWith(it)}?.let {value.drop(it.length).trim()}.orEmpty()
+        return stripped.takeIf {t.matches(it,sn)}.orEmpty()
+    }
+    val groups=input.mapNotNull { (raw,score)->normalize(raw).takeIf(String::isNotEmpty)?.let {it to score} }.groupBy {it.first}
+    val winner=groups.entries.maxWithOrNull(compareBy<Map.Entry<String,List<Pair<String,Float>>>> {it.value.size}
+        .thenBy {t.matches(it.key,sn)}.thenBy {it.value.map {p->p.second}.average()}) ?: return null
+    val votes=winner.value.size
+    val score=winner.value.map {it.second}.average().toFloat()
+    val valid=t.matches(winner.key,sn)
+    val high=winner.value.count {it.second>=.93f}
+    val qualifies=valid && score>=.93f && high>=2 && votes>=2 &&
+        (votes>=3 || input.size<=2) && (t.mode!=2 || Rules.fits(winner.key,if(sn)t.numbers else t.models,1))
+    return if(qualifies)winner.key to score else null
+}
+
 class HoldGate {
     private var anchor:Reading?=null
     private var start=0L

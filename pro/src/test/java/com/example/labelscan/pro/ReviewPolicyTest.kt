@@ -27,6 +27,15 @@ class ReviewPolicyTest {
         assertFalse(doubleReadOk("型号DYC-JQ25" to .99f,"型号DYC-JQ25" to .99f,t,false))
         assertTrue(doubleReadOk(r.model to .991f,r.model to .95f,t,false))
     }
+    @Test fun majorityRepairsSingleEnhancementConfusion(){
+        val good="C2438261226002"
+        val reads=listOf(good to .965f,"T2438261226002" to .952f,good to .985f,"编号C2438261226002" to .943f)
+        assertEquals(good,consensus(reads,t,true)?.first)
+        assertNull(consensus(listOf(good to .99f,"T2438261226002" to .98f),t,true))
+        assertNull(consensus(listOf(good to .90f,good to .91f,"T2438261226002" to .99f),t,true))
+        assertNull(consensus(listOf("编号C2438261226002" to .99f,"编号C2438261226002" to .98f),t,true))
+        assertNull(consensus(listOf(good to .99f,good to .98f),t.copy(serialPrefix="T"),true))
+    }
     @Test fun movementResetsClock(){
         val gate=HoldGate();assertEquals(400,gate.remaining(r,100,400));assertEquals(200,gate.remaining(r,300,400))
         val moved=r.copy(lines=FloatArray(24){.025f});assertEquals(400,gate.remaining(moved,500,400));assertEquals(0,gate.remaining(moved,900,400))

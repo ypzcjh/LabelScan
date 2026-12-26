@@ -149,21 +149,25 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 val enhanced=m.mat();CV.equalizeHist(field,enhanced)
                 val other=runField(sn,"增强",enhanced,1.5)
                 val agree=doubleReadOk(one,other,profile,sn)
-                if(!agree)safe=false
                 val frequent=still && learning.getInt("${profile.id}:$sn",0)>=2
                 if(agree && !frequent && !edge && clear){
                     options.add(listOf(one.first));return one.first to minOf(one.second,other.second)
                 }
                 val third=runField(sn,"主体",isolate(image,box,m),1.5)
-                if(!still)return ranked(listOf(one,other,third),profile,sn).firstOrNull()?:one
+                if(!still){
+                    val reads=listOf(one,other,third)
+                    val accepted=if(agree)one else consensus(reads,profile,sn)
+                    if(accepted==null)safe=false
+                    return accepted?:ranked(reads,profile,sn).firstOrNull()?:one
+                }
                 val margin=max(3,box.height*2/3)
                 val wider=m.keep(image.submat(guard.y,guard.y+guard.height,max(0,box.x-margin),min(image.cols(),box.x+box.width+margin/2)))
                 val fourth=runField(sn,"扩边",wider,1.5)
                 val results=listOf(one,other,third,fourth)
-                if(results.any {it.first!=one.first || it.second<.95f})safe=false
-                val order=ranked(results,profile,sn)
-                options.add(order.map {it.first})
-                return order.firstOrNull()?:one
+                val accepted=if(agree && !edge && clear)one else consensus(results,profile,sn)
+                if(accepted==null)safe=false
+                options.add(ranked(results,profile,sn).map {it.first})
+                return accepted?:ranked(results,profile,sn).firstOrNull()?:one
             }
             val model=checkField(false,ma,a,first);val serial=checkField(true,sb,b,second)
             val ok=profile.matches(model.first,false) && profile.matches(serial.first,true)
