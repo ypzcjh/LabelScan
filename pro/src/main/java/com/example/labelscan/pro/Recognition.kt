@@ -10,7 +10,7 @@ import org.opencv.core.*
 import org.opencv.imgproc.Imgproc as CV
 import kotlin.math.*
 
-data class Reading(val model:String,val serial:String,val score:Float,val lines:FloatArray,val crop:Bitmap?=null,val verified:Boolean=false)
+data class Reading(val model:String,val serial:String,val score:Float,val lines:FloatArray,val crop:Bitmap?=null,val verified:Boolean=false,val proof:Bitmap?=null)
 
 private class Memory:AutoCloseable {
     val mats=ArrayList<Mat>()
@@ -24,11 +24,20 @@ class Recognition(private val ctx:Context):AutoCloseable {
     @Volatile var template:PlateTemplate = PlateTemplate.defaults()
 
     private val env by lazy { OrtEnvironment.getEnvironment() }
-    private val keys by lazy { listOf("")+ctx.assets.open("keys.txt").bufferedReader().use { it.readLines() }+listOf(" ") }
+    private fun asset(name:String,hash:String):ByteArray {
+        val data=ctx.assets.open(name).use {it.readBytes()}
+        val actual=java.security.MessageDigest.getInstance("SHA-256").digest(data).joinToString(""){"%02x".format(it.toInt() and 255)}
+        check(actual==hash){"$name 校验失败"};return data
+    }
+    private val keys by lazy { listOf("")+asset("keys.txt","28b2362ad4ab2dc38769aa72feb535e3a9ddb3fd2a7585a05920e6393b1dc7f7").inputStream().bufferedReader().use { it.readLines() }+listOf(" ") }
+    fun diagnose():String {
+        check(loaded);val n=keys.size-2;session.value
+        return "PP-OCRv4 · CPU · 已加载\n模型与字典校验通过 · $n 项"
+    }
     private val session = lazy {
         OrtSession.SessionOptions().use { opt ->
             opt.setIntraOpNumThreads(2)
-            env.createSession(ctx.assets.open("rec.onnx").use { it.readBytes() },opt)
+            env.createSession(asset("rec.onnx","48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b"),opt)
         }
     }
     private val loaded by lazy { OpenCVLoader.initLocal() }
@@ -86,23 +95,43 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val profile=template
         fun readFields(image:Mat,ma:Rect,sb:Rect,lines:FloatArray,crop:Bitmap?):Reading? {
             val a=isolate(image,ma,m);val b=isolate(image,sb,m)
-            val first=recognize(a);val second=recognize(b)
+            val attempts=mutableListOf<Pair<String,Bitmap>>()
+            fun runField(sn:Boolean,label:String,mat:Mat,scale:Double):Pair<String,Float>{
+                var input:Bitmap?=null
+                val start=android.os.SystemClock.elapsedRealtime()
+                val result=recognize(mat,scale){if(still)input=Bitmap.createBitmap(it.cols(),it.rows(),Bitmap.Config.ARGB_8888).also { bmp->Utils.matToBitmap(it,bmp) }}
+                input?.let { bmp->
+                    val ms=android.os.SystemClock.elapsedRealtime()-start
+                    val title=if(sn)"编号" else "型号"
+                    attempts.add("$title $label · ${result.first.take(40)} · ${"%.1f".format(result.second*100)}% · $ms ms" to bmp)
+                }
+                return result
+            }
+            val first=runField(false,"主体",a,1.5);val second=runField(true,"主体",b,1.5)
             early?.invoke(first.first,second.first)
             var safe=still
             fun checkField(sn:Boolean,box:Rect,field:Mat,one:Pair<String,Float>):Pair<String,Float> {
                 val valid=profile.matches(one.first,sn)
                 if(!still)return one
                 val frequent=learning.getInt("${profile.id}:$sn",0)>=2
-                val known=if(sn)profile.numbers.isNotBlank() else profile.models.isNotBlank()
-                if(valid && known && !frequent && profile.mode==1 && one.second>=.985f)return one
-                val other=recognize(if(valid && known && !frequent)field else m.keep(image.submat(box)),1.35)
-                if(!valid || other.first!=one.first || other.second<.95f || (profile.mode==2 && !Rules.fits(one.first,if(sn)profile.numbers else profile.models,1)))safe=false
-                return if(!valid && profile.matches(other.first,sn))other else one
+                val whole=m.keep(image.submat(box))
+                val other=runField(sn,"全框",whole,1.35)
+                val disagree=other.first!=one.first
+                val weak=!valid || disagree || other.second<.95f || one.second<.95f
+                if(weak || (profile.mode==2 && !Rules.fits(one.first,if(sn)profile.numbers else profile.models,1)))safe=false
+                if(!weak && !frequent)return one
+                val enhanced=m.mat();CV.equalizeHist(whole,enhanced)
+                val third=runField(sn,"增强",enhanced,1.5)
+                val fourth=runField(sn,"原比例",field,1.0)
+                val results=listOf(one,other,third,fourth)
+                if(results.any {it.first!=one.first})safe=false
+                val group=results.filter {profile.matches(it.first,sn)}.groupBy {it.first}.values.maxByOrNull {it.size}
+                return if(group!=null && group.size>=3)group.first() else one
             }
             val model=checkField(false,ma,a,first);val serial=checkField(true,sb,b,second)
             val ok=profile.matches(model.first,false) && profile.matches(serial.first,true)
             if(!still && !ok && profile.id!="default")return null
-            return Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,safe && ok)
+            return Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,safe && ok,if(still)proofSheet(attempts) else null)
         }
         if(profile.id!="default") {
             val boxes=profile.boxes(src.cols().toFloat()/src.rows())
@@ -185,11 +214,12 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val crop=if(still) Bitmap.createBitmap(1000,460,Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(plate,it) } else null
         readFields(plate,boxes[1],boxes[2],lines,crop)
     }
-    private fun recognize(field:Mat,ratio:Double=1.5):Pair<String,Float> = Memory().use { m ->
+    private fun recognize(field:Mat,ratio:Double,inspect:(Mat)->Unit):Pair<String,Float> = Memory().use { m ->
         val norm=m.mat();Core.normalize(field,norm,0.0,255.0,Core.NORM_MINMAX)
         val padded=m.mat();Core.copyMakeBorder(norm,padded,6,6,7,7,Core.BORDER_CONSTANT,Scalar(255.0))
         val w=round(48.0*ratio*padded.cols()/padded.rows()).toInt().coerceIn(16,1280);val resized=m.mat()
         CV.resize(padded,resized,Size(w.toDouble(),48.0));val bytes=ByteArray(w*48);resized.get(0,0,bytes)
+        inspect(resized)
         val input=FloatArray(bytes.size*3){(bytes[it%bytes.size].toInt() and 255)/127.5f-1f}
         val s=session.value
         OnnxTensor.createTensor(env,FloatBuffer.wrap(input),longArrayOf(1,3,48,w.toLong())).use { tensor ->

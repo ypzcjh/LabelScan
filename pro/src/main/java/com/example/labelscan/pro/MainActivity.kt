@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
     private var granted by mutableStateOf(false)
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
     private val save = registerForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg")) { uri -> uri?.let { camera.export(it) } }
+    private val proofSave=registerForActivityResult(ActivityResultContracts.CreateDocument("image/png")){it?.let(camera::exportProof)}
     private val pick=registerForActivityResult(ActivityResultContracts.GetMultipleContents()){ camera.albums(it) }
     private val sheet=registerForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")){uri->uri?.let(camera::sheet)}
     private fun allowed() = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -59,7 +60,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary=mint,background=ink,surface=panel)) {
                 Surface(Modifier.fillMaxSize(), color=ink,contentColor=Color.White) {
-                    if (granted) Scanner(camera,{pick.launch("image/*")},{sheet.launch("铭牌记录.xlsx")}) { save.launch("铭牌_${System.currentTimeMillis()}.jpg") }
+                    if (granted) Scanner(camera,{proofSave.launch("OCR_${System.currentTimeMillis()}.png")},{pick.launch("image/*")},{sheet.launch("铭牌记录.xlsx")}) { save.launch("铭牌_${System.currentTimeMillis()}.jpg") }
                     else Column(Modifier.padding(24.dp),verticalArrangement=Arrangement.Center) {
                         Text("铭牌扫描 Pro",fontSize=24.sp)
                         Text("需要相机权限才能取景。照片只在本机处理。",Modifier.padding(vertical=20.dp))
@@ -76,7 +77,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() { camera.close(); super.onDestroy() }
 }
 
-@Composable private fun Scanner(c: CameraController, pick:()->Unit, exportSheet:()->Unit, save: () -> Unit) {
+@Composable private fun Scanner(c: CameraController, exportProof:()->Unit, pick:()->Unit, exportSheet:()->Unit, save: () -> Unit) {
     var templateDialog by remember {mutableStateOf(false)}
     Box(Modifier.fillMaxSize().background(ink)) {
         Column(Modifier.fillMaxSize()) {
@@ -85,7 +86,7 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick=c::checkNext,enabled=c.waiting>0 && !c.busy) { Text("待核 ${c.waiting}") }
                 TextButton(onClick={c.history=true;c.pauseScan(true)},enabled=!c.busy) { Text("记录 ${c.rows.size}") }
-                TextButton(onClick={c.diagnostics = !c.diagnostics}) { Text(if(c.diagnostics) "收起" else "诊断") }
+                TextButton(onClick={c.running=false;c.reset();c.pauseScan(true);c.diagnostics=true},enabled=!c.busy) { Text("设置") }
                 TextButton(onClick=c::light,enabled=c.ready && c.hasFlash && !c.busy) { Text(if(c.flash) "关补光" else "补光") }
             }
             Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
@@ -123,6 +124,21 @@ class MainActivity : ComponentActivity() {
                 Text(c.message,Modifier.weight(1f),fontSize=13.sp,color=mint)
                 Button(onClick=c::toggle,enabled=!c.busy && c.ready){ Text(if(c.running) "停止连扫" else "开始连扫") }
             }
+        }
+        if(c.diagnostics){
+            fun finish(){c.diagnostics=false;c.pauseScan(false)}
+            AlertDialog(onDismissRequest={finish()},title={Text("连扫设置与诊断")},text={
+                Column(Modifier.verticalScroll(rememberScrollState())){
+                    Text("连续一致 ${c.frames} 帧 · 默认 2 帧")
+                    Row {for(i in 1..5) Box(Modifier.weight(1f).height(48.dp).background(if(i==c.frames)mint else panel).clickable {c.configure(i,c.interval)},contentAlignment=Alignment.Center){Text("$i",color=if(i==c.frames)ink else Color.White)}}
+                    Text("最短间隔（毫秒）",Modifier.padding(top=12.dp))
+                    Row {for(i in listOf(100,150,200,240,300))Box(Modifier.weight(1f).height(48.dp).background(if(i==c.interval)mint else panel).clickable {c.configure(c.frames,i)},contentAlignment=Alignment.Center){Text("$i",color=if(i==c.interval)ink else Color.White,fontSize=13.sp)}}
+                    Text("设置自动记忆。次数只控制预览触发，成片冲突仍需复核。",fontSize=13.sp)
+                    HorizontalDivider(Modifier.padding(vertical=12.dp))
+                    Text(c.engineStatus,color=mint)
+                    Text("${android.os.Build.MODEL} · ${c.af} · ${ratio(c.zoom)}")
+                }
+            },confirmButton={TextButton(onClick={finish()}){Text("完成")}})
         }
         if(templateDialog){
             AlertDialog(onDismissRequest={templateDialog=false;c.pauseScan(false)},title={Text("选择铭牌模板")},text={
@@ -179,6 +195,29 @@ class MainActivity : ComponentActivity() {
                     if(c.reviewing.isEmpty())TextButton(onClick={editing=true},enabled=!c.busy){Text("校正模板")}
                 }
                 if(editing) TemplateEditor(c,bmp){editing=false}
+                var inspect by remember(bmp){mutableStateOf(false)}
+                if(inspect)androidx.compose.ui.window.Dialog(onDismissRequest={if(!c.busy)inspect=false},properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)){
+                    Column(Modifier.fillMaxSize().background(ink).padding(14.dp)){
+                        Text("成片 OCR 输入 · 灰度图",fontSize=20.sp)
+                        Text(c.engineStatus,color=mint,fontSize=13.sp)
+                        Text("复读使用当前模板：${c.activeTemplate.name} · 双指缩放",fontSize=13.sp)
+                        val img=c.suggestion?.proof?:c.proof
+                        var z by remember(img){mutableFloatStateOf(1f)}
+                        var pan by remember(img){mutableStateOf(Offset.Zero)}
+                        Box(Modifier.fillMaxWidth().weight(1f).clipToBounds().pointerInput(img){detectTransformGestures {_,d,f,_->
+                            z=(z*f).coerceIn(1f,6f);val dx=size.width*(z-1)/2;val dy=size.height*(z-1)/2
+                            pan=Offset((pan.x+d.x).coerceIn(-dx,dx),(pan.y+d.y).coerceIn(-dy,dy))
+                        }},contentAlignment=Alignment.Center){
+                            if(img!=null)Image(img.asImageBitmap(),"字段、分数与耗时",Modifier.fillMaxSize().graphicsLayer {scaleX=z;scaleY=z;translationX=pan.x;translationY=pan.y}) else Text("暂无字段输入，请检查定位")
+                        }
+                        c.suggestion?.let {r->Text("复读建议：${r.model} / ${r.serial}",color=mint);Button(onClick={c.adopt();inspect=false},enabled=!c.busy){Text("采用建议并返回核对")}}
+                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly){
+                            TextButton(onClick={inspect=false;c.suggestion=null},enabled=!c.busy){Text("返回")}
+                            TextButton(onClick=exportProof,enabled=img!=null && !c.busy){Text("存诊断图")}
+                            Button(onClick=c::reread,enabled=!c.busy){Text(if(c.busy)"处理中" else "重新识别")}
+                        }
+                    }
+                }
                 var scale by remember(bmp) { mutableFloatStateOf(1f) }
                 var offset by remember(bmp) { mutableStateOf(Offset.Zero) }
                 Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().pointerInput(bmp) {
@@ -192,7 +231,10 @@ class MainActivity : ComponentActivity() {
                 }
                 Column(Modifier.fillMaxWidth().heightIn(max=272.dp).verticalScroll(rememberScrollState()).padding(horizontal=16.dp)){
                     if(c.timing.isNotEmpty() && c.reviewing.isEmpty())Text(c.timing,color=mint,fontSize=12.sp)
-                    Text(c.note,color=Color(0xffffcf79),fontSize=13.sp)
+                    Row(verticalAlignment=Alignment.CenterVertically){
+                        Text(c.note,Modifier.weight(1f),color=Color(0xffffcf79),fontSize=13.sp)
+                        TextButton(onClick={c.suggestion=null;inspect=true},enabled=!c.busy){Text("OCR 诊断")}
+                    }
                     OutlinedTextField(c.model,{c.model=it.uppercase()},Modifier.fillMaxWidth(),label={Text("型号")},singleLine=true,enabled=!c.busy)
                     OutlinedTextField(c.serial,{c.serial=it.uppercase()},Modifier.fillMaxWidth(),label={Text("产品编号")},singleLine=true,enabled=!c.busy)
                     Row(Modifier.fillMaxWidth().padding(vertical=12.dp),horizontalArrangement=Arrangement.SpaceEvenly) {
@@ -216,7 +258,10 @@ class MainActivity : ComponentActivity() {
     var numbers by remember {mutableStateOf(t.numbers)}
     var mode by remember {mutableIntStateOf(t.mode)}
     var rules by remember {mutableStateOf(false)}
-    val legal=Rules.examples(models).all {Rules.legal(it,false)} && Rules.examples(numbers).all {Rules.legal(it,true)}
+    var mp by remember {mutableStateOf(t.modelPrefix)}
+    var sp by remember {mutableStateOf(t.serialPrefix)}
+    val compatible=listOf(mp to models,sp to numbers).all { (prefix,raw)->prefix.matches(Regex("[A-Z0-9._/-]{0,64}")) && Rules.examples(raw).all {it.startsWith(prefix)} }
+    val legal=compatible && Rules.examples(models).all {Rules.legal(it,false)} && Rules.examples(numbers).all {Rules.legal(it,true)}
     var name by remember {mutableStateOf(if(t.id=="default")"" else t.name)}
     var big by remember {mutableStateOf(if(t.id=="default")NormRect(.08f,.35f,.84f,.3f) else t.boxes(ratio).first())}
     var model by remember {mutableStateOf(t.model)}
@@ -233,6 +278,9 @@ class MainActivity : ComponentActivity() {
                     Text(Rules.summary(models),color=mint)
                     OutlinedTextField(numbers,{numbers=it.uppercase().take(512)},label={Text("产品编号样本")},maxLines=3)
                     Text(Rules.summary(numbers),color=mint)
+                    OutlinedTextField(mp,{mp=it.trim().uppercase()},label={Text("型号固定前缀，如 DYC-JQ")},singleLine=true)
+                    OutlinedTextField(sp,{sp=it.trim().uppercase()},label={Text("编号固定前缀，如 C")},singleLine=true)
+                    Text(if(compatible)"前缀可留空。仅用于校验，不替换原字。" else "前缀不合法或与样本不符",color=if(compatible)dim else Color.Yellow)
                     Row{listOf("严格","智能","宽松").forEachIndexed { i,s->TextButton(onClick={mode=i}){Text(if(i==mode)"●$s" else s)} }}
                     Text(listOf("匹配样本格式及共有字母前缀","匹配字符结构，同结构的尾数长度可在样本范围内变化","允许样本长度上下浮动一位，仍需复读")[mode],fontSize=13.sp)
                     if(!legal)Text("型号至少3位，编号至少5位并含数字。仅支持字母、数字和 . / _ -",color=Color.Yellow)
@@ -265,7 +313,7 @@ class MainActivity : ComponentActivity() {
             Slider(value=selected.h,onValueChange={update(selected.copy(h=it).clamp())},valueRange=.04f..1f)
             Row {
                 TextButton(onClick=close,enabled=!c.busy){Text("取消")}
-                Button(onClick={c.saveTemplate(name,big,model,serial,models,numbers,mode,close)},enabled=!c.busy && name.isNotBlank() && legal){Text(if(name.trim()==t.name)"更新模板" else "另存并应用")}
+                Button(onClick={c.saveTemplate(name,big,model,serial,models,numbers,mode,mp,sp,close)},enabled=!c.busy && name.isNotBlank() && legal){Text(if(name.trim()==t.name)"更新模板" else "另存并应用")}
             }
         }
     }
@@ -280,7 +328,7 @@ class MainActivity : ComponentActivity() {
         if(lines!=null){
             for(k in 0..2) for(i in 0..3){
                 fun pt(j:Int):Offset {val a=k*8+2*(j%4);return Offset(lines[a]*size.width,lines[a+1]*size.height)}
-                drawLine(if(c.stable==3) mint else if(k==0) Color(0xff65b8ff) else Color(0xffffcb68),pt(i),pt(i+1),if(k==0) stroke else stroke*.65f)
+                drawLine(if(c.stable==c.frames) mint else if(k==0) Color(0xff65b8ff) else Color(0xffffcb68),pt(i),pt(i+1),if(k==0) stroke else stroke*.65f)
             }
         } else if(c.activeTemplate.id!="default") {
             c.activeTemplate.boxes(size.width/size.height).forEachIndexed { i,r->

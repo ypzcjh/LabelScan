@@ -51,6 +51,12 @@ class CameraController(private val host: ComponentActivity) {
     var ready by mutableStateOf(false)
     var failed by mutableStateOf(false)
     var diagnostics by mutableStateOf(false)
+    var frames by mutableIntStateOf(prefs.getInt("frames",2).coerceIn(1,5));private set
+    var interval by mutableIntStateOf(prefs.getInt("interval",150));private set
+    fun configure(n:Int,ms:Int){
+        frames=n.coerceIn(1,5);interval=ms.coerceIn(100,300)
+        prefs.edit().putInt("frames",frames).putInt("interval",interval).apply();clearLive()
+    }
     private var afScanning = false
     private var waitAf = false
     private var afMiss = false
@@ -62,7 +68,41 @@ class CameraController(private val host: ComponentActivity) {
     var templateList by mutableStateOf(templates.all())
     var activeTemplate by mutableStateOf(templates.active())
     private val vote=Vote()
-    init { engine.template=activeTemplate }
+    var engineStatus by mutableStateOf("正在校验模型和字典…")
+    var proof by mutableStateOf<Bitmap?>(null)
+    var suggestion by mutableStateOf<Reading?>(null)
+    init {
+        engine.template=activeTemplate
+        io.execute {
+            val status=runCatching {engine.diagnose()}.getOrElse {"加载失败：${it.message?:it.javaClass.simpleName}"}
+            main.execute {engineStatus=status}
+        }
+    }
+    fun reread(){
+        val bmp=review?:return
+        if(busy)return
+        busy=true;suggestion=null
+        io.execute {
+            val r=runCatching {engine.photo(bmp)}.getOrNull()
+            main.execute {
+                busy=false;suggestion=r
+                if(r==null)notifyUser("未能定位，保留原读数")
+            }
+        }
+    }
+    fun adopt(){
+        val item=suggestion?:return
+        model=item.model;serial=item.serial;proof=item.proof;initial=item;suggestion=null
+        note="已采用复读结果，请逐字确认"
+    }
+    fun exportProof(uri:android.net.Uri){
+        val image=suggestion?.proof?:proof?:return
+        busy=true
+        io.execute {
+            val ok=runCatching {requireNotNull(host.contentResolver.openOutputStream(uri)).use {check(image.compress(Bitmap.CompressFormat.PNG,100,it))}}.isSuccess
+            main.execute {busy=false;notifyUser(if(ok)"已导出诊断图" else "导出失败")}
+        }
+    }
     private val records=host.getSharedPreferences("confirmed",0)
     var rows by mutableStateOf(currentRows())
     var history by mutableStateOf(false)
@@ -99,14 +139,14 @@ class CameraController(private val host: ComponentActivity) {
         templates.select(id);activeTemplate=selected;engine.template=selected;blocked=null;running=false;clearLive()
         restoreZoom();notifyUser("已切换模板：${selected.name}")
     }
-    fun saveTemplate(name:String,plate:NormRect,modelBox:NormRect,serialBox:NormRect,models:String,numbers:String,mode:Int,done:()->Unit) {
+    fun saveTemplate(name:String,plate:NormRect,modelBox:NormRect,serialBox:NormRect,models:String,numbers:String,mode:Int,mp:String,sp:String,done:()->Unit) {
         val bmp=review?:return
         val clean=name.trim();val prior=activeTemplate
         val replace=prior.id!="default" && prior.name==clean
         if(clean.isBlank() || (!replace && templateList.any { it.name.equals(clean,true) })){notifyUser("请换一个未使用的名称");return}
         val id=if(replace) prior.id else java.util.UUID.randomUUID().toString()
         val sample=File(host.filesDir,"sample-$id.jpg")
-        val saved=PlateTemplate(id,clean,plate,modelBox,serialBox,bmp.width.toFloat()/bmp.height,0,sample.path,models,numbers,mode)
+        val saved=PlateTemplate(id,clean,plate,modelBox,serialBox,bmp.width.toFloat()/bmp.height,0,sample.path,models,numbers,mode,mp,sp)
         val currentZoom=desired
         busy=true;running=false
         io.execute {
@@ -121,7 +161,7 @@ class CameraController(private val host: ComponentActivity) {
                 busy=false
                 if(result.isFailure)notifyUser("模板写入失败") else {
                     if(!replace)prefs.edit().putFloat("zoom:$id",currentZoom).apply()
-                    templateList=templates.all();activeTemplate=saved;blocked=null;clearLive();initial=read
+                    templateList=templates.all();activeTemplate=saved;blocked=null;clearLive();initial=read;proof=read?.proof;suggestion=null
                     model=read?.model.orEmpty();serial=read?.serial.orEmpty();detail=read?.crop
                     note="已应用 $clean · 请核对新读数";done()
                 }
@@ -162,15 +202,16 @@ class CameraController(private val host: ComponentActivity) {
         running=false;pauseScan(true);busy=true
         io.execute {
             val bmp=BitmapFactory.decodeFile(paths.path)
+            val evidence=BitmapFactory.decodeFile(paths.path+".png")
             main.execute {
-                busy=false;reviewing=key;review=bmp?:Bitmap.createBitmap(10,10,Bitmap.Config.ARGB_8888)
+                busy=false;proof=evidence;suggestion=null;reviewing=key;review=bmp?:Bitmap.createBitmap(10,10,Bitmap.Config.ARGB_8888)
                 model=info.getOrNull(0).orEmpty();serial=info.getOrNull(1).orEmpty();photoSize="待核对 $waiting";note=info.getOrNull(2).orEmpty()
             }
         }
     }
     private fun removePending(){
         if(reviewing.isNotEmpty()){
-            pending.edit().remove(reviewing).apply();File(host.filesDir,reviewing).delete();reviewing="";waiting=pending.all.size
+            pending.edit().remove(reviewing).apply();File(host.filesDir,reviewing).delete();File(host.filesDir,"$reviewing.png").delete();reviewing="";waiting=pending.all.size
         }
     }
     fun skipPending(){removePending();retake();if(waiting>0)checkNext()}
@@ -188,7 +229,7 @@ class CameraController(private val host: ComponentActivity) {
         val prev=expected;val m=r?.model.orEmpty();val n=r?.serial.orEmpty()
         val match=imported || (prev!=null && prev.model==m && prev.serial==n && prev.score>=.90f)
         val autoSave=match && r!=null && r.verified && r.score>=.95f && Vote.valid(m,n)
-        val reason=when{r==null->"未定位表格，请核对";!match->"预览和成片不一致";else->"请核对字符及首尾"}
+        val reason=when{r==null->"未定位表格，请核对";!match->"预览 ${prev?.model} / ${prev?.serial} · 成片需核对";else->"请核对字符及首尾"}
         val key="pending-${java.util.UUID.randomUUID()}.jpg"
         busy=true
         io.execute {
@@ -198,7 +239,8 @@ class CameraController(private val host: ComponentActivity) {
                     val row=java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date())+"  |  $m  |  $n"
                     check(records.edit().putString(n,row).commit());"已保存"
                 }else{
-                    File(host.filesDir,key).outputStream().use {check((r?.crop?:bmp).compress(Bitmap.CompressFormat.JPEG,94,it))}
+                    File(host.filesDir,key).outputStream().use {check(bmp.compress(Bitmap.CompressFormat.JPEG,96,it))}
+                    r?.proof?.let {sheet->File(host.filesDir,"$key.png").outputStream().use {check(sheet.compress(Bitmap.CompressFormat.PNG,100,it))}}
                     check(pending.edit().putString(key,"${m.replace("|","")}|${n.replace("|","")}|$reason").commit());"待核对"
                 }
             }.getOrDefault("写入失败")
@@ -226,7 +268,7 @@ class CameraController(private val host: ComponentActivity) {
         val id=seq
         try {
             val now=SystemClock.elapsedRealtime()
-            if(paused || now-last<240) return
+            if(paused || now-last<interval) return
             last=now
             val crop=image.cropRect; val w=crop.width();val h=crop.height()
             val plane=image.planes[0];val buf=plane.buffer.duplicate();val start=buf.position()
@@ -242,15 +284,15 @@ class CameraController(private val host: ComponentActivity) {
                 if(running && now-lastNotice>2400 && !policy.pending && !locked)hint="连扫中 · 对准即可，无需按快门"
                 live=r
                 if(r==null){missing++;if(missing>=3)blocked=null}else missing=0
-                val ok=vote.accept(if(policy.pending || afScanning || afMiss) null else r,now)
+                val ok=vote.accept(if(policy.pending || afScanning || afMiss) null else r,now,frames)
                 stable=vote.count
                 message=when {
                     r==null -> if(activeTemplate.id=="default")"请让表格四边完整入镜" else "对齐文字并检查样本格式"
                     blocked==r.serial -> "已处理，换下一块"
                     afScanning || afMiss -> "等待镜头合焦"
                     r.score<.9f || !Vote.valid(r.model,r.serial) -> if(running) "保持稳定，将转入待核" else "请靠近或手拍复核"
-                    ok -> "连续三次一致"
-                    else -> "读数核验 $stable/3"
+                    ok -> "已通过 $frames 帧核验"
+                    else -> "读数核验 $stable/$frames"
                 }
                 val old=lastBox
                 uncertain=if(r!=null && old!=null && !policy.pending && !afScanning && !afMiss && (0..7).all {k->kotlin.math.abs(r.lines[k]-old[k])<.035f}) uncertain+1 else 0
@@ -507,7 +549,7 @@ class CameraController(private val host: ComponentActivity) {
             result.onSuccess { (bmp,size) ->
                 if(batch || expected!=null){batchResult(bmp,ocr.getOrNull(),out,imported);return@execute}
                 review=bmp;photoSize=size;file=if(imported)null else out
-                val r=ocr.getOrNull();val prev=expected;initial=r
+                val r=ocr.getOrNull();val prev=expected;initial=r;proof=r?.proof;suggestion=null
                 detail=r?.crop;model=r?.model.orEmpty();serial=r?.serial.orEmpty()
                 note=when {
                     ocr.isFailure -> "识别异常：${ocr.exceptionOrNull()?.javaClass?.simpleName}，请手填"
@@ -515,14 +557,14 @@ class CameraController(private val host: ComponentActivity) {
                     prev!=null && (prev.model!=model || prev.serial!=serial) -> "与预览不同：${prev.model} / ${prev.serial}，请核对"
                     !activeTemplate.matches(model,false) || !activeTemplate.matches(serial,true) -> "与样本规则不符，请人工核对"
                     !r.verified || r.score<.95f || !Vote.valid(model,serial) -> "读数不确定，请逐字核对"
-                    prev!=null -> "三帧与成片一致，请核对后保存"
+                    prev!=null -> "预览与成片一致，请核对后保存"
                     else -> "请核对字母、连字符和前导零"
                 }
             }.onFailure { paused=false;expected=null;errors++;if(batch)nextPhoto() else hint="照片解码失败" }
         }
         if(imported)out.delete()
     }
-    fun retake() { if (!busy) { reviewing="";review = null; detail=null; file?.delete(); file = null;expected=null;initial=null;timing="";reset();paused=false;restoreZoom() } }
+    fun retake() { if (!busy) { reviewing="";review = null; detail=null; file?.delete(); file = null;expected=null;initial=null;proof=null;suggestion=null;timing="";reset();paused=false;restoreZoom() } }
     fun export(uri: android.net.Uri) {
         val source = file ?: return
         busy = true

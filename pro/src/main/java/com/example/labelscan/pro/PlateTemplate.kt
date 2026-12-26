@@ -14,9 +14,10 @@ data class PlateTemplate(
     val aspect: Float = 1f,
     val digits: Int = 0,
     val sample: String = "",
-    val models:String="",val numbers:String="",val mode:Int=1
+    val models:String="",val numbers:String="",val mode:Int=1,
+    val modelPrefix:String="",val serialPrefix:String=""
 ) {
-    fun matches(value:String,sn:Boolean)=Rules.legal(value,sn) && (!sn || accepts(value)) && Rules.fits(value,if(sn)numbers else models,mode)
+    fun matches(value:String,sn:Boolean)=value.startsWith(if(sn)serialPrefix else modelPrefix) && Rules.legal(value,sn) && (!sn || accepts(value)) && Rules.fits(value,if(sn)numbers else models,mode)
     fun accepts(s:String)=digits==0 || (s.length==digits && s.all { it in '0'..'9' })
     fun boxes(ratio:Float):List<NormRect> {
         val view=NormRect(0f,0f,minOf(1f,aspect/ratio),minOf(1f,ratio/aspect))
@@ -25,13 +26,13 @@ data class PlateTemplate(
     }
     fun toJson() = JSONObject().put("id",id).put("name",name)
         .put("plate",plate.json()).put("model",model.json()).put("serial",serial.json())
-        .put("aspect",aspect.toDouble()).put("digits",digits).put("sample",sample).put("models",models).put("numbers",numbers).put("mode",mode)
+        .put("aspect",aspect.toDouble()).put("digits",digits).put("sample",sample).put("models",models).put("numbers",numbers).put("mode",mode).put("mp",modelPrefix).put("sp",serialPrefix)
 
     companion object {
         fun fromJson(j: JSONObject) = PlateTemplate(
             j.getString("id"),j.getString("name"),NormRect.from(j.getJSONObject("plate")),
             NormRect.from(j.getJSONObject("model")),NormRect.from(j.getJSONObject("serial")),
-            j.getDouble("aspect").toFloat(),j.optInt("digits"),j.optString("sample"),j.optString("models"),j.optString("numbers"),j.optInt("mode",1)
+            j.getDouble("aspect").toFloat(),j.optInt("digits"),j.optString("sample"),j.optString("models"),j.optString("numbers"),j.optInt("mode",1),j.optString("mp"),j.optString("sp")
         )
         fun defaults() = PlateTemplate("default","默认铭牌",NormRect(0f,0f,1f,1f),
             NormRect(.510f,.335f,.472f,.183f),NormRect(.550f,.598f,.432f,.174f))
