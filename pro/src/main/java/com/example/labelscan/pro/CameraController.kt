@@ -58,9 +58,13 @@ class CameraController(private val host: ComponentActivity) {
     private val defaultHint = "点文字对焦 · 长按锁焦"
 
     private val engine=Recognition(host.applicationContext)
+    private val templates=TemplateStore(host.applicationContext)
+    var templateList by mutableStateOf(templates.all())
+    var activeTemplate by mutableStateOf(templates.active())
     private val vote=Vote()
+    init { engine.template=activeTemplate }
     private val records=host.getSharedPreferences("confirmed",0)
-    var rows by mutableStateOf(records.all.values.filterIsInstance<String>().sortedDescending())
+    var rows by mutableStateOf(currentRows())
     var history by mutableStateOf(false)
     var running by mutableStateOf(false)
     var live by mutableStateOf<Reading?>(null)
@@ -90,8 +94,60 @@ class CameraController(private val host: ComponentActivity) {
         lastNotice=SystemClock.elapsedRealtime();hint=text
         android.widget.Toast.makeText(host,text,android.widget.Toast.LENGTH_SHORT).show()
     }
+    fun selectTemplate(id:String) {
+        val selected=templateList.firstOrNull { it.id==id } ?: return
+        templates.select(id);activeTemplate=selected;engine.template=selected;blocked=null;running=false;clearLive()
+        notifyUser("已切换模板：${selected.name}")
+    }
+    fun saveTemplate(name:String,plate:NormRect,modelBox:NormRect,serialBox:NormRect,digits:Int,done:()->Unit) {
+        val bmp=review?:return
+        val clean=name.trim();val prior=activeTemplate
+        val replace=prior.id!="default" && prior.name==clean
+        if(clean.isBlank() || (!replace && templateList.any { it.name.equals(clean,true) })){notifyUser("请换一个未使用的名称");return}
+        val id=if(replace) prior.id else java.util.UUID.randomUUID().toString()
+        val sample=File(host.filesDir,"sample-$id.jpg")
+        val saved=PlateTemplate(id,clean,plate,modelBox,serialBox,bmp.width.toFloat()/bmp.height,digits,sample.path)
+        busy=true;running=false
+        io.execute {
+            val result=runCatching {
+                val s=minOf(1f,480f/maxOf(bmp.width,bmp.height))
+                val thumb=Bitmap.createScaledBitmap(bmp,maxOf(1,(bmp.width*s).toInt()),maxOf(1,(bmp.height*s).toInt()),true)
+                sample.outputStream().use {check(thumb.compress(Bitmap.CompressFormat.JPEG,85,it))}
+                templates.save(saved);engine.template=saved
+            }
+            val read=if(result.isSuccess)runCatching {engine.photo(bmp)}.getOrNull() else null
+            main.execute {
+                busy=false
+                if(result.isFailure)notifyUser("模板写入失败") else {
+                    templateList=templates.all();activeTemplate=saved;blocked=null;clearLive()
+                    model=read?.model.orEmpty();serial=read?.serial.orEmpty();detail=read?.crop
+                    note="已应用 $clean · 请核对新读数";done()
+                }
+            }
+        }
+    }
+    private val prefix:String get()="@batch:"
+    private fun currentRows()=records.all.filterKeys { !it.startsWith(prefix) }.values.filterIsInstance<String>().sortedDescending()
+    private fun archives()=records.all.keys.filter {it.startsWith(prefix)}.sortedDescending()
+    var batches by mutableStateOf(archives())
+    var selectedBatch by mutableStateOf("")
+    fun shownRows():List<String> {
+        if(selectedBatch.isEmpty())return rows
+        return records.getString(selectedBatch,null)?.lines().orEmpty()
+    }
+    fun finishBatch(archive:Boolean){
+        if(busy || waiting>0 || selectedBatch.isNotEmpty() || rows.isEmpty())return
+        val snapshot=rows;busy=true
+        io.execute {
+            val edit=records.edit()
+            if(archive) edit.putString(prefix+java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS",java.util.Locale.CHINA).format(java.util.Date()),snapshot.joinToString("\n"))
+            records.all.keys.filterNot {it.startsWith(prefix)}.forEach {edit.remove(it)}
+            val ok=edit.commit()
+            main.execute {busy=false;rows=currentRows();batches=archives();blocked=null;notifyUser(if(!ok)"写入失败，请检查存储" else if(archive)"已归档，开始新批次" else "已清空当前批次")}
+        }
+    }
     fun sheet(uri:android.net.Uri){
-        val data=rows.reversed().map { it.split("  |  ") }
+        val data=shownRows().reversed().map { it.split("  |  ") }
         io.execute {
             val ok=runCatching { requireNotNull(host.contentResolver.openOutputStream(uri)).use { XlsxWriter.write4(it,listOf("时间","型号","产品编号"),data) } }.isSuccess
             main.execute { notifyUser(if(ok) "已导出 ${data.size} 条" else "导出失败") }
@@ -145,7 +201,7 @@ class CameraController(private val host: ComponentActivity) {
                 }
             }.getOrDefault("写入失败")
             main.execute {
-                if(outcome=="已保存")rows=records.all.values.filterIsInstance<String>().sortedDescending()
+                if(outcome=="已保存")rows=currentRows()
                 if(outcome=="重复，已跳过")duplicates++
                 if(outcome=="写入失败")errors++
                 waiting=pending.all.size;blocked=prev?.serial;expected=null;busy=false;reset()
@@ -197,7 +253,7 @@ class CameraController(private val host: ComponentActivity) {
                 val old=lastBox
                 uncertain=if(r!=null && old!=null && !policy.pending && !afScanning && !afMiss && (0..7).all {k->kotlin.math.abs(r.lines[k]-old[k])<.035f}) uncertain+1 else 0
                 lastBox=r?.lines
-                if(r!=null && running && (ok || uncertain>=5) && blocked!=r.serial && !waitAf){
+                if(r!=null && running && (ok || (activeTemplate.id=="default" && uncertain>=5)) && blocked!=r.serial && !waitAf){
                     expected=if(ok)r else r.copy(score=0f);capture()
                 }
             }
@@ -223,7 +279,7 @@ class CameraController(private val host: ComponentActivity) {
             val saved=records.edit().putString(n,row).commit()
             main.execute {
                 busy=false
-                if(saved){rows=records.all.values.filterIsInstance<String>().sortedDescending();blocked=expected?.serial?:n;val follow=reviewing.isNotEmpty();removePending();retake();if(follow&&waiting>0)checkNext();android.widget.Toast.makeText(host,"已保存 $n",android.widget.Toast.LENGTH_SHORT).show()}
+                if(saved){rows=currentRows();blocked=expected?.serial?:n;val follow=reviewing.isNotEmpty();removePending();retake();if(follow&&waiting>0)checkNext();android.widget.Toast.makeText(host,"已保存 $n",android.widget.Toast.LENGTH_SHORT).show()}
                 else note="保存失败，请检查存储空间"
             }
         }

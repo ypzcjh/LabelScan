@@ -21,6 +21,8 @@ private class Memory:AutoCloseable {
 
 // All calls, including close, run on a single worker.
 class Recognition(private val ctx:Context):AutoCloseable {
+    @Volatile var template:PlateTemplate = PlateTemplate.defaults()
+
     private val env by lazy { OrtEnvironment.getEnvironment() }
     private val keys by lazy { listOf("")+ctx.assets.open("keys.txt").bufferedReader().use { it.readLines() }+listOf(" ") }
     private val session = lazy {
@@ -50,6 +52,26 @@ class Recognition(private val ctx:Context):AutoCloseable {
         }
     }
     private fun scan(src:Mat,still:Boolean):Reading? = Memory().use { m ->
+        val profile=template
+        if(profile.id!="default") {
+            val boxes=profile.boxes(src.cols().toFloat()/src.rows())
+            fun region(r:NormRect):Mat {
+                val x=(r.x*src.cols()).toInt().coerceIn(0,src.cols()-1)
+                val y=(r.y*src.rows()).toInt().coerceIn(0,src.rows()-1)
+                return m.keep(src.submat(Rect(x,y,(r.w*src.cols()).roundToInt().coerceIn(1,src.cols()-x),(r.h*src.rows()).roundToInt().coerceIn(1,src.rows()-y))))
+            }
+            val a=region(boxes[1]);val b=region(boxes[2])
+            if(min(a.rows(),b.rows())<8)return@use null
+            val model=recognize(a);val sn=recognize(b)
+            val valid=Vote.valid(model.first,sn.first) && profile.accepts(sn.first)
+            if(!still && !valid)return@use null
+            val verified=still && valid && listOf(a to model,b to sn).all { (field,read)->
+                val other=recognize(field,1.35);other.first==read.first && other.second>=.95f
+            }
+            val lines=boxes.flatMap { r->listOf(r.x,r.y,r.x+r.w,r.y,r.x+r.w,r.y+r.h,r.x,r.y+r.h) }.toFloatArray()
+            val crop=if(still){val p=region(boxes[0]);Bitmap.createBitmap(p.cols(),p.rows(),Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(p,it) }}else null
+            return@use Reading(model.first,sn.first,min(model.second,sn.second),lines,crop,verified)
+        }
         val scale=720.0/src.cols();val small=m.mat()
         CV.resize(src,small,Size(720.0,round(src.rows()*scale)),0.0,0.0,CV.INTER_AREA)
         val edge=m.mat();val adaptive=m.mat();val blurred=m.mat()
@@ -91,8 +113,9 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val original=m.keep(MatOfPoint2f(*corners.map { Point(it.x/scale,it.y/scale) }.toTypedArray()))
         val t=m.keep(CV.getPerspectiveTransform(original,dst));val plate=m.mat()
         CV.warpPerspective(src,plate,t,Size(1000.0,460.0))
-        fun field(x:Int,y:Int,h:Int):Rect {
-            val region=m.keep(plate.submat(Rect(x,y,982-x,h)))
+        fun field(box:Rect):Rect {
+            val x=box.x;val y=box.y;val h=box.height
+            val region=m.keep(plate.submat(box))
             val mask=m.mat();val stats=m.mat()
             CV.threshold(region,mask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
             val n=CV.connectedComponentsWithStats(mask,m.mat(),stats,m.mat())
@@ -101,9 +124,16 @@ class Recognition(private val ctx:Context):AutoCloseable {
             val threshold=if(median.isEmpty())40.0 else median[median.size/2]*.72
             val start=parts.filter { it[3]>=threshold && it[4]>=60 && it[2]>=5 }.minOfOrNull { it[0] }
             val left=if(start==null || start>640) x else max(x,start-9)
-            return Rect(left,y,982-left,h)
+            return Rect(left,y,max(1,x+box.width-left),h)
         }
-        val boxes=listOf(Rect(0,0,999,459),field(510,154,84),field(550,275,80))
+        val selected=template
+        fun rect(r:NormRect):Rect {
+            val c=r.clamp();val x=(c.x*1000).toInt().coerceIn(0,998);val y=(c.y*460).toInt().coerceIn(0,458)
+            val w=(c.w*1000).toInt().coerceIn(1,1000-x);val h=(c.h*460).toInt().coerceIn(1,460-y)
+            return Rect(x,y,w,h)
+        }
+        val modelBox=rect(selected.model);val serialBox=rect(selected.serial)
+        val boxes=listOf(rect(selected.plate),field(modelBox),field(serialBox))
         val coords=m.keep(MatOfPoint2f(*boxes.flatMap { listOf(it.tl(),Point(it.br().x,it.tl().y),it.br(),Point(it.tl().x,it.br().y)) }.toTypedArray()))
         val mapped=m.keep(MatOfPoint2f());Core.perspectiveTransform(coords,mapped,m.keep(t.inv()))
         val lines=mapped.toArray().flatMap { listOf((it.x/src.cols()).toFloat(),(it.y/src.rows()).toFloat()) }.toFloatArray()
@@ -120,7 +150,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
     private fun recognize(field:Mat,ratio:Double=1.5):Pair<String,Float> = Memory().use { m ->
         val norm=m.mat();Core.normalize(field,norm,0.0,255.0,Core.NORM_MINMAX)
         val padded=m.mat();Core.copyMakeBorder(norm,padded,6,6,7,7,Core.BORDER_CONSTANT,Scalar(255.0))
-        val w=round(48.0*ratio*padded.cols()/padded.rows()).toInt();val resized=m.mat()
+        val w=round(48.0*ratio*padded.cols()/padded.rows()).toInt().coerceIn(16,1280);val resized=m.mat()
         CV.resize(padded,resized,Size(w.toDouble(),48.0));val bytes=ByteArray(w*48);resized.get(0,0,bytes)
         val input=FloatArray(bytes.size*3){(bytes[it%bytes.size].toInt() and 255)/127.5f-1f}
         val s=session.value
