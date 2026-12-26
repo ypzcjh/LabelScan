@@ -99,11 +99,14 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 val offset=Point();row.locateROI(Size(),offset)
                 var x=offset.x.toInt();var y=offset.y.toInt();var right=x+row.cols();var bottom=y+row.rows()
                 val mask=inkMask
-                val dx=max(2,box.height/2);val dy=max(2,box.height/6)
+                val dx=max(2,box.height/3);val dy=max(2,box.height/8)
                 // Search for clean margins, but do not follow a table rule indefinitely.
                 fun ink(l:Int,t:Int,r:Int,b:Int):Boolean {
-                    val band=mask.submat(t,b,l,r)
-                    return try { val n=Core.countNonZero(band);n>=2 && n<band.total()*.84 } finally {band.release()}
+                    val vertical=r-l<=2
+                    val ix=if(vertical)0 else (r-l)/10
+                    val iy=if(vertical)(b-t)/7 else 0
+                    val band=mask.submat(t+iy,b-iy,l+ix,r-ix)
+                    return try { val density=Core.countNonZero(band).toDouble()/band.total();density in (if(vertical).19 else .12)..0.88 } finally {band.release()}
                 }
                 val lo=max(0,x-dx);val hi=min(image.cols(),right+dx)
                 val up=max(0,y-dy);val down=min(image.rows(),bottom+dy)
@@ -111,7 +114,8 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 while(right<hi && ink(max(x,right-2),y,right,bottom))right++
                 while(y>up && ink(x,y,right,min(y+2,bottom)))y--
                 while(bottom<down && ink(x,max(y,bottom-2),right,bottom))bottom++
-                if(ink(x,y,x+1,bottom)||ink(right-1,y,right,bottom)||ink(x,y,right,y+1)||ink(x,bottom-1,right,bottom))clear=false
+                if((x==0 && ink(x,y,x+1,bottom)) || (right==image.cols() && ink(right-1,y,right,bottom)) ||
+                    (y==0 && ink(x,y,right,y+1)) || (bottom==image.rows() && ink(x,bottom-1,right,bottom)))clear=false
                 val pad=max(2,box.height/18)
                 x=max(0,x-pad);right=min(image.cols(),right+pad)
                 val corrected=Rect(x,y,right-x,bottom-y);regions.add(box to corrected)
@@ -140,7 +144,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
             fun checkField(sn:Boolean,box:Rect,field:Mat,one:Pair<String,Float>):Pair<String,Float> {
                 val valid=profile.matches(one.first,sn)
                 if(!still){
-                    if(valid || profile.id=="default")return one
+                    if(valid && one.second>=.90f)return one
                     val full=runField(sn,"全框",m.keep(image.submat(box)),1.35)
                     return if(profile.matches(full.first,sn))full else one
                 }

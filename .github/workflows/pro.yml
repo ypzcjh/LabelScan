@@ -1,4 +1,4 @@
-name: Pro camera 3.4.0
+name: Pro camera 3.4.1
 on:
   push:
     branches: [scan-v3]
@@ -37,13 +37,13 @@ jobs:
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify "$apk"
           "$tools/aapt" dump badging "$apk" > badging.txt
-          grep -F "package: name='com.example.labelscan.pro.stable' versionCode='340' versionName='3.4.0'" badging.txt
-          cp "$apk" LabelScan-Pro-3.4.0.apk
-          sha256sum LabelScan-Pro-3.4.0.apk > SHA256.txt
+          grep -F "package: name='com.example.labelscan.pro.stable' versionCode='341' versionName='3.4.1'" badging.txt
+          cp "$apk" LabelScan-Pro-3.4.1.apk
+          sha256sum LabelScan-Pro-3.4.1.apk > SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: LabelScan-Pro-3.4.0
+          name: LabelScan-Pro-3.4.1
           path: |
-            LabelScan-Pro-3.4.0.apk
+            LabelScan-Pro-3.4.1.apk
             SHA256.txt
           if-no-files-found: error
