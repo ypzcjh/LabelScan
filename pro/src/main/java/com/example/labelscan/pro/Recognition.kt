@@ -23,6 +23,7 @@ private class Memory:AutoCloseable {
 // All calls, including close, run on a single worker.
 class Recognition(private val ctx:Context):AutoCloseable {
     @Volatile var template:PlateTemplate = PlateTemplate.defaults()
+    @Volatile var enhance:Boolean = false
 
     private val env by lazy { OrtEnvironment.getEnvironment() }
     private fun asset(name:String,hash:String):ByteArray {
@@ -88,6 +89,37 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val top=max(0,row.minOf {it[1]}-pad);val bottom=min(roi.rows(),row.maxOf {it[1]+it[3]}+pad)
         return if(right-left<box.width*.42)fallback() else mem.keep(roi.submat(top,bottom,left,right))
     }
+    // Expand for search context, then return only the field's own glyph row so
+    // adjacent printed labels never enter OCR. Null means no reliable crop.
+    private fun expandedCrop(image:Mat,box:Rect,guard:Rect,mem:Memory):Pair<Rect,Mat>? {
+        val margin=max(3,box.height*2/3)
+        val left=max(0,box.x-margin);val right=min(image.cols(),box.x+box.width+margin/2)
+        val top=max(0,guard.y);val bottom=min(image.rows(),guard.y+guard.height)
+        if(right-left<max(8,box.width/2) || bottom-top<box.height/2)return null
+        val roi=mem.keep(image.submat(top,bottom,left,right))
+        val mask=mem.mat();CV.threshold(roi,mask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
+        val stats=mem.mat()
+        val count=CV.connectedComponentsWithStats(mask,mem.mat(),stats,mem.mat())
+        val minH=max(2,(box.height*.30f).toInt());val maxH=max(minH+1,(box.height*1.25f).toInt())
+        val minW=max(1,(box.height*.06f).toInt());val maxW=max(minW+1,(box.height*1.20f).toInt())
+        val parts=(1 until count).map { i->IntArray(5).also {stats.get(i,0,it)} }.filter {
+            val x=it[0];val w=it[2];val h=it[3];val area=it[4]
+            h in minH..maxH && w in minW..maxW && area>=h*.9 && x>0 && x+w<roi.cols()
+        }
+        val bx=box.x-left
+        val inside=parts.filter {it[0]<bx+box.width && it[0]+it[2]>bx}
+        if(inside.size<2)return null
+        val medH=inside.map {it[3]}.sorted()[inside.size/2]
+        val baseline=inside.map {it[1]+it[3]}.sorted()[inside.size/2]
+        val row=inside.filter {abs(it[1]+it[3]-baseline)<=medH*.24 && it[3]>=medH*.70}
+        if(row.size<2)return null
+        val pad=max(2,medH/7)
+        val x0=max(0,row.minOf {it[0]}-pad);val x1=min(roi.cols(),row.maxOf {it[0]+it[2]}+pad)
+        val y0=max(0,row.minOf {it[1]}-pad);val y1=min(roi.rows(),row.maxOf {it[1]+it[3]}+pad)
+        if(x1<=x0 || y1<=y0 || x1-x0<box.width*.42f || x1-x0>box.width+2*box.height)return null
+        val rect=Rect(left+x0,top+y0,x1-x0,y1-y0)
+        return rect to mem.keep(roi.submat(y0,y1,x0,x1))
+    }
     private fun scan(src:Mat,still:Boolean,early:((String,String)->Unit)?=null):Reading? = Memory().use { m ->
         val profile=template
         fun readFields(image:Mat,ma:Rect,sb:Rect,lines:FloatArray,crop:Bitmap?,tracked:Boolean=true):Reading? {
@@ -146,28 +178,32 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 val edge=box.x-guard.x>max(2,box.height/18) ||
                     guard.x+guard.width-box.x-box.width>max(2,box.height/18)
                 if(!still && profile.matches(one.first,sn) && one.second>=.90f && !edge)return one
-                val enhanced=m.mat();CV.equalizeHist(field,enhanced)
-                val other=runField(sn,"增强",enhanced,1.5)
-                val agree=doubleReadOk(one,other,profile,sn)
                 val frequent=still && learning.getInt("${profile.id}:$sn",0)>=2
+                val second=if(enhance){
+                    val enhanced=m.mat();CV.equalizeHist(field,enhanced)
+                    runField(sn,"增强",enhanced,1.5)
+                }else runField(sn,"主体",isolate(image,box,m),1.5)
+                val agree=doubleReadOk(one,second,profile,sn)
                 if(agree && !frequent && !edge && clear){
-                    options.add(listOf(one.first));return one.first to minOf(one.second,other.second)
+                    options.add(listOf(one.first));return one.first to minOf(one.second,second.second)
                 }
-                val third=runField(sn,"主体",isolate(image,box,m),1.5)
-                if(!still){
-                    val reads=listOf(one,other,third)
-                    val accepted=if(agree)one else consensus(reads,profile,sn)
-                    if(accepted==null)safe=false
-                    return accepted?:ranked(reads,profile,sn).firstOrNull()?:one
+                val reads=mutableListOf(one,second)
+                if(enhance)reads.add(runField(sn,"主体",isolate(image,box,m),1.5))
+                val crop=expandedCrop(image,box,guard,m)
+                if(crop!=null){
+                    val (rect,mat)=crop
+                    val tolerance=max(2,box.height/18)
+                    val changed=abs(rect.x-box.x)>tolerance || abs(rect.y-box.y)>tolerance ||
+                        abs(rect.x+rect.width-box.x-box.width)>tolerance ||
+                        abs(rect.y+rect.height-box.y-box.height)>tolerance
+                    if(changed)reads.add(runField(sn,"扩边裁",mat,1.5))
                 }
-                val margin=max(3,box.height*2/3)
-                val wider=m.keep(image.submat(guard.y,guard.y+guard.height,max(0,box.x-margin),min(image.cols(),box.x+box.width+margin/2)))
-                val fourth=runField(sn,"扩边",wider,1.5)
-                val results=listOf(one,other,third,fourth)
-                val accepted=if(agree && !edge && clear)one else consensus(results,profile,sn)
+                val order=ranked(reads,profile,sn)
+                val needThird=(edge || frequent) && reads.size<3
+                val accepted=if(needThird)null else consensus(reads,profile,sn)
                 if(accepted==null)safe=false
-                options.add(ranked(results,profile,sn).map {it.first})
-                return accepted?:ranked(results,profile,sn).firstOrNull()?:one
+                options.add(order.map {it.first})
+                return accepted?:order.firstOrNull()?:one
             }
             val model=checkField(false,ma,a,first);val serial=checkField(true,sb,b,second)
             val ok=profile.matches(model.first,false) && profile.matches(serial.first,true)

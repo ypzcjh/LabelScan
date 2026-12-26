@@ -36,6 +36,15 @@ class ReviewPolicyTest {
         assertNull(consensus(listOf("编号C2438261226002" to .99f,"编号C2438261226002" to .98f),t,true))
         assertNull(consensus(listOf(good to .99f,good to .98f),t.copy(serialPrefix="T"),true))
     }
+    @Test fun rawFieldReadsCanOutvoteEnhancementConfusion(){
+        val good="DYC-JQ25" to .990f
+        val confuse="DYC-JO25" to .934f
+        val subject="DYC-JQ25" to .986f
+        val cleaned="DYC-JQ25" to .996f
+        assertEquals("DYC-JQ25",consensus(listOf(good,confuse,subject,cleaned),t,false)?.first)
+        assertEquals("DYC-JQ25",consensus(listOf(good,confuse,subject),t,false)?.first)
+        assertNull(consensus(listOf(good,confuse),t,false))
+    }
     @Test fun movementResetsClock(){
         val gate=HoldGate();assertEquals(400,gate.remaining(r,100,400));assertEquals(200,gate.remaining(r,300,400))
         val moved=r.copy(lines=FloatArray(24){.025f});assertEquals(400,gate.remaining(moved,500,400));assertEquals(0,gate.remaining(moved,900,400))

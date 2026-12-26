@@ -51,8 +51,10 @@ class CameraController(private val host: ComponentActivity) {
     var ready by mutableStateOf(false)
     var failed by mutableStateOf(false)
     var diagnostics by mutableStateOf(false)
+    var enhance by mutableStateOf(prefs.getBoolean("enhance",false));private set
     var frames by mutableIntStateOf(prefs.getInt("frames",2).coerceIn(1,5));private set
     var interval by mutableIntStateOf(prefs.getInt("interval",150));private set
+    fun changeEnhance(value:Boolean){enhance=value;prefs.edit().putBoolean("enhance",value).apply();engine.enhance=value;clearLive()}
     fun configure(n:Int,ms:Int){
         frames=n.coerceIn(1,5);interval=ms.coerceIn(100,300)
         prefs.edit().putInt("frames",frames).putInt("interval",interval).apply();clearLive()
@@ -72,7 +74,7 @@ class CameraController(private val host: ComponentActivity) {
     var proof by mutableStateOf<Bitmap?>(null)
     var suggestion by mutableStateOf<Reading?>(null)
     init {
-        engine.template=activeTemplate
+        engine.template=activeTemplate;engine.enhance=enhance
         io.execute {
             val status=runCatching {engine.diagnose()}.getOrElse {"加载失败：${it.message?:it.javaClass.simpleName}"}
             main.execute {engineStatus=status}

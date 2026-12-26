@@ -136,6 +136,13 @@ class MainActivity : ComponentActivity() {
                     Text("稳定时间（毫秒）",Modifier.padding(top=12.dp))
                     Row {for(i in listOf(0,200,400,600,800))Box(Modifier.weight(1f).height(48.dp).background(if(i==c.hold)mint else panel).clickable {c.setHoldTime(i)},contentAlignment=Alignment.Center){Text(if(i==0)"立即" else "$i",color=if(i==c.hold)ink else Color.White,fontSize=13.sp)}}
                     Text("稳定时间与帧数同时计算。移动、失焦或读数变化后重新计时。",fontSize=13.sp)
+                    Row(Modifier.fillMaxWidth().padding(top=12.dp),verticalAlignment=Alignment.CenterVertically){
+                        Column(Modifier.weight(1f)) {
+                            Text("增强识别（低光辅助）",fontSize=14.sp)
+                            Text(if(c.enhance)"已开启 · 高对比或反光时可能降低准确率" else "已关闭 · 原图 + 主体复核，扩边后先裁剪",fontSize=12.sp,color=dim)
+                        }
+                        Switch(checked=c.enhance,onCheckedChange={c.changeEnhance(it)},enabled=!c.busy)
+                    }
                     HorizontalDivider(Modifier.padding(vertical=12.dp))
                     Text(c.engineStatus,color=mint)
                     Text("${android.os.Build.MODEL} · ${c.af} · ${ratio(c.zoom)}")
