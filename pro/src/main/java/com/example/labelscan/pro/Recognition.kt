@@ -1,0 +1,122 @@
+package com.example.labelscan.pro
+
+import android.content.Context
+import android.graphics.Bitmap
+import ai.onnxruntime.*
+import java.nio.FloatBuffer
+import org.opencv.android.OpenCVLoader
+import org.opencv.android.Utils
+import org.opencv.core.*
+import org.opencv.imgproc.Imgproc as CV
+import kotlin.math.*
+
+data class Reading(val model:String,val serial:String,val score:Float,val lines:FloatArray,val crop:Bitmap?=null)
+
+private class Memory:AutoCloseable {
+    val mats=ArrayList<Mat>()
+    fun <T:Mat> keep(m:T):T { mats.add(m); return m }
+    fun mat()=keep(Mat())
+    override fun close() { mats.asReversed().forEach { it.release() } }
+}
+
+// All calls, including close, run on a single worker.
+class Recognition(private val ctx:Context):AutoCloseable {
+    private val env by lazy { OrtEnvironment.getEnvironment() }
+    private val keys by lazy { listOf("")+ctx.assets.open("keys.txt").bufferedReader().use { it.readLines() }+listOf(" ") }
+    private val session = lazy {
+        OrtSession.SessionOptions().use { opt ->
+            opt.setIntraOpNumThreads(2)
+            env.createSession(ctx.assets.open("rec.onnx").use { it.readBytes() },opt)
+        }
+    }
+    private val loaded by lazy { OpenCVLoader.initLocal() }
+    override fun close() { if(session.isInitialized()) session.value.close() }
+    fun photo(b:Bitmap):Reading? {
+        check(loaded)
+        return Memory().use { m ->
+            val rgba=m.mat(); val gray=m.mat(); Utils.bitmapToMat(b,rgba)
+            CV.cvtColor(rgba,gray,CV.COLOR_RGBA2GRAY); scan(gray,true)
+        }
+    }
+    fun frame(bytes:ByteArray,w:Int,h:Int,rotation:Int):Reading? {
+        check(loaded)
+        return Memory().use { m ->
+            val src=m.keep(Mat(h,w,CvType.CV_8UC1));src.put(0,0,bytes)
+            val gray=m.mat()
+            if(rotation==0) scan(src,false) else {
+                Core.rotate(src,gray,when(rotation){90->Core.ROTATE_90_CLOCKWISE;180->Core.ROTATE_180;else->Core.ROTATE_90_COUNTERCLOCKWISE})
+                scan(gray,false)
+            }
+        }
+    }
+    private fun scan(src:Mat,still:Boolean):Reading? = Memory().use { m ->
+        val scale=720.0/src.cols();val small=m.mat()
+        CV.resize(src,small,Size(720.0,round(src.rows()*scale)),0.0,0.0,CV.INTER_AREA)
+        val edge=m.mat();val adaptive=m.mat();val blurred=m.mat()
+        CV.GaussianBlur(small,blurred,Size(3.0,3.0),0.0);CV.Canny(blurred,edge,35.0,105.0)
+        CV.adaptiveThreshold(small,adaptive,255.0,0,1,35,9.0)
+        val kernel=m.keep(CV.getStructuringElement(CV.MORPH_RECT,Size(3.0,3.0)))
+        val dst=m.keep(MatOfPoint2f(Point(),Point(999.0,0.0),Point(999.0,459.0),Point(0.0,459.0)))
+        val candidate=m.mat();val dark=m.mat();val values=ByteArray(460000)
+        var best=0.0; var chosen:Array<Point>?=null
+        for(mask in listOf(edge,adaptive)) {
+            CV.morphologyEx(mask,mask,CV.MORPH_CLOSE,kernel)
+            val contours=ArrayList<MatOfPoint>()
+            try {
+                CV.findContours(mask,contours,m.mat(),CV.RETR_LIST,CV.CHAIN_APPROX_SIMPLE)
+                for(co in contours) {
+                    if(CV.contourArea(co)<15000) continue
+                    val poly=m.keep(MatOfPoint2f(*co.toArray()));val q=m.keep(MatOfPoint2f())
+                    CV.approxPolyDP(poly,q,.025*CV.arcLength(poly,true),true)
+                    if(q.total()!=4L || !CV.isContourConvex(m.keep(MatOfPoint(*q.toArray())))) continue
+                    val points=q.toArray();val first=points.indices.minBy { points[it].x+points[it].y }
+                    val dir=if(points[(first+1)%4].x>points[(first+3)%4].x) 1 else -1
+                    val corners=Array(4){points[(first+it*dir+4)%4]}
+                    val lengths=DoubleArray(4){ val a=corners[it];val b=corners[(it+1)%4];hypot(a.x-b.x,a.y-b.y) }
+                    if((lengths[0]+lengths[2])/(lengths[1]+lengths[3]) !in 1.55..2.65) continue
+                    val t=m.keep(CV.getPerspectiveTransform(m.keep(MatOfPoint2f(*corners)),dst))
+                    CV.warpPerspective(small,candidate,t,Size(1000.0,460.0));CV.adaptiveThreshold(candidate,dark,255.0,0,1,31,12.0)
+                    dark.get(0,0,values)
+                    fun row(a:Int,b:Int)=(a..b).maxOf { y -> (0..999).count { values[y*1000+it].toInt()!=0 } }/1000.0
+                    val bars=listOf(137,246,356).map { row(it-12,it+12) }
+                    val vertical=(405..449).maxOf { x -> (145..349).count { values[it*1000+x].toInt()!=0 } }/205.0
+                    val score=bars.sum()+vertical+.45*(row(0,13)+row(446,459))
+                    if(score>best && bars.min()>.4 && vertical>.4) { best=score;chosen=corners }
+                }
+            } finally { contours.forEach { it.release() } }
+            if(best>4.8) break
+        }
+        val corners=chosen ?: return@use null
+        if(best<3.05) return@use null
+        val original=m.keep(MatOfPoint2f(*corners.map { Point(it.x/scale,it.y/scale) }.toTypedArray()))
+        val t=m.keep(CV.getPerspectiveTransform(original,dst));val plate=m.mat()
+        CV.warpPerspective(src,plate,t,Size(1000.0,460.0))
+        val boxes=listOf(Rect(0,0,999,459),Rect(515,154,450,84),Rect(554,275,418,80))
+        val coords=m.keep(MatOfPoint2f(*boxes.flatMap { listOf(it.tl(),Point(it.br().x,it.tl().y),it.br(),Point(it.tl().x,it.br().y)) }.toTypedArray()))
+        val mapped=m.keep(MatOfPoint2f());Core.perspectiveTransform(coords,mapped,m.keep(t.inv()))
+        val lines=mapped.toArray().flatMap { listOf((it.x/src.cols()).toFloat(),(it.y/src.rows()).toFloat()) }.toFloatArray()
+        val model=recognize(m.keep(plate.submat(boxes[1])))
+        val serial=recognize(m.keep(plate.submat(boxes[2])))
+        val crop=if(still) Bitmap.createBitmap(1000,460,Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(plate,it) } else null
+        Reading(model.first,serial.first,min(model.second,serial.second),lines,crop)
+    }
+    private fun recognize(field:Mat):Pair<String,Float> = Memory().use { m ->
+        val norm=m.mat();Core.normalize(field,norm,0.0,255.0,Core.NORM_MINMAX)
+        val padded=m.mat();Core.copyMakeBorder(norm,padded,6,6,7,7,Core.BORDER_CONSTANT,Scalar(255.0))
+        val w=round(72.0*padded.cols()/padded.rows()).toInt();val resized=m.mat()
+        CV.resize(padded,resized,Size(w.toDouble(),48.0));val bytes=ByteArray(w*48);resized.get(0,0,bytes)
+        val input=FloatArray(bytes.size*3){(bytes[it%bytes.size].toInt() and 255)/127.5f-1f}
+        val s=session.value
+        OnnxTensor.createTensor(env,FloatBuffer.wrap(input),longArrayOf(1,3,48,w.toLong())).use { tensor ->
+            s.run(mapOf(s.inputNames.first() to tensor)).use { result ->
+                @Suppress("UNCHECKED_CAST") val frames=(result[0].value as Array<Array<FloatArray>>)[0]
+                val text=StringBuilder();var prev=-1;var sum=0f;var count=0
+                for(row in frames) {
+                    var idx=0;for(i in 1 until row.size) if(row[i]>row[idx]) idx=i
+                    if(idx!=0 && idx!=prev) { text.append(keys[idx]);sum+=row[idx];count++ };prev=idx
+                }
+                text.toString().trim().uppercase() to sum/max(1,count)
+            }
+        }
+    }
+}

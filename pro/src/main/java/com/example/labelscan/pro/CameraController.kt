@@ -57,6 +57,87 @@ class CameraController(private val host: ComponentActivity) {
     private var force = false
     private val defaultHint = "点文字对焦 · 长按锁焦"
 
+    private val engine=Recognition(host.applicationContext)
+    private val vote=Vote()
+    private val records=host.getSharedPreferences("confirmed",0)
+    var rows by mutableStateOf(records.all.values.filterIsInstance<String>().sortedDescending())
+    var history by mutableStateOf(false)
+    var running by mutableStateOf(false)
+    var live by mutableStateOf<Reading?>(null)
+    var stable by mutableIntStateOf(0)
+    var message by mutableStateOf("对准完整铭牌表格")
+    var model by mutableStateOf("")
+    var serial by mutableStateOf("")
+    var note by mutableStateOf("")
+    var detail by mutableStateOf<Bitmap?>(null)
+    private var expected:Reading?=null
+    private var blocked:String?=null
+    private var missing=0
+    private var analysis:androidx.camera.core.ImageAnalysis?=null
+    @Volatile private var seq=0
+    @Volatile private var paused=false
+    private var last=0L
+    private fun clearLive(){ seq++;vote.reset();stable=0;live=null;message="对准完整铭牌表格" }
+    fun pauseScan(value:Boolean){paused=value;clearLive()}
+    fun toggle(){running=!running;clearLive();blocked=null}
+    private fun analyze(image:androidx.camera.core.ImageProxy){
+        val id=seq
+        try {
+            val now=SystemClock.elapsedRealtime()
+            if(paused || now-last<240) return
+            last=now
+            val crop=image.cropRect; val w=crop.width();val h=crop.height()
+            val plane=image.planes[0];val buf=plane.buffer.duplicate();val start=buf.position()
+            val pixels=ByteArray(w*h)
+            for(y in 0 until h){
+                val k=start+(crop.top+y)*plane.rowStride+crop.left*plane.pixelStride
+                if(plane.pixelStride==1){buf.position(k);buf.get(pixels,y*w,w)}
+                else for(x in 0 until w) pixels[y*w+x]=buf.get(k+x*plane.pixelStride)
+            }
+            val r=engine.frame(pixels,w,h,image.imageInfo.rotationDegrees)
+            main.execute {
+                if(id!=seq || paused || !ready || busy || history || review!=null || host.isDestroyed || !host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@execute
+                live=r
+                if(r==null){missing++;if(missing>=3)blocked=null}else missing=0
+                val ok=vote.accept(if(policy.pending || afScanning || afMiss) null else r,now)
+                stable=vote.count
+                message=when {
+                    r==null -> "请让表格四边完整入镜"
+                    blocked==r.serial -> "已记录此编号，请换下一块"
+                    afScanning || afMiss -> "等待镜头合焦"
+                    r.score<.9f || !Vote.valid(r.model,r.serial) -> "请靠近或手拍复核"
+                    ok -> "连续三次一致"
+                    else -> "读数核验 $stable/3"
+                }
+                if(r!=null && running && ok && blocked!=r.serial && !waitAf){expected=r;capture()}
+            }
+        } catch(e:Throwable){main.execute { if(id==seq){clearLive();message="预览识别异常：${e.javaClass.simpleName}"} }}
+        finally { image.close() }
+    }
+    fun album(uri:android.net.Uri){
+        if(busy)return
+        paused=true;clearLive();busy=true;expected=null;hint="读取相册…"
+        io.execute {
+            val out=File(host.cacheDir,"import-${System.currentTimeMillis()}.img")
+            runCatching { requireNotNull(host.contentResolver.openInputStream(uri)).use { input->out.outputStream().use { input.copyTo(it) } }; decode(out,true) }
+                .onFailure {main.execute {busy=false;paused=false;hint="读取照片失败"}}
+        }
+    }
+    fun confirm(){
+        val m=model.trim();val n=serial.trim()
+        if(!Vote.valid(m,n)){note="请核对两项，仅支持英文、数字及 . / _ -";return}
+        if(records.contains(n)){note="此编号已保存，未重复写入";return}
+        val row=java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date())+"  |  $m  |  $n"
+        busy=true
+        io.execute {
+            val saved=records.edit().putString(n,row).commit()
+            main.execute {
+                busy=false
+                if(saved){rows=records.all.values.filterIsInstance<String>().sortedDescending();blocked=expected?.serial?:n;retake();android.widget.Toast.makeText(host,"已保存 $n",android.widget.Toast.LENGTH_SHORT).show()}
+                else note="保存失败，请检查存储空间"
+            }
+        }
+    }
     fun attach(v: PreviewView) {
         view = v
         v.scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -99,7 +180,15 @@ class CameraController(private val host: ComponentActivity) {
                 val group = UseCaseGroup.Builder().setViewPort(requireNotNull(v.viewPort))
                     .addUseCase(preview).addUseCase(cap).build()
                 p.unbindAll()
-                val cam = p.bindToLifecycle(host,CameraSelector.DEFAULT_BACK_CAMERA,group)
+                val analyzer=androidx.camera.core.ImageAnalysis.Builder()
+                    .setTargetResolution(android.util.Size(1280,960))
+                    .setBackpressureStrategy(androidx.camera.core.ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                analysis=analyzer;analyzer.setAnalyzer(io){ analyze(it) }
+                val all=UseCaseGroup.Builder().setViewPort(requireNotNull(v.viewPort)).addUseCase(preview).addUseCase(cap).addUseCase(analyzer).build()
+                val cam=try {p.bindToLifecycle(host,CameraSelector.DEFAULT_BACK_CAMERA,all)} catch(e:IllegalArgumentException){
+                    analyzer.clearAnalyzer();analysis=null;p.unbindAll();message="本机仅支持拍照后识别"
+                    p.bindToLifecycle(host,CameraSelector.DEFAULT_BACK_CAMERA,group)
+                }
                 camera = cam; shot = cap; hasFlash = cam.cameraInfo.hasFlashUnit()
                 cam.cameraInfo.torchState.observe(host) { if (id == generation) flash = it == 1 }
                 cam.cameraInfo.zoomState.observe(host) { if (id == generation) { zoom = it.zoomRatio; maximum = it.maxZoomRatio } }
@@ -132,7 +221,7 @@ class CameraController(private val host: ComponentActivity) {
     }
     private fun warn() { force = true; hint = "未确认合焦 · 再按一次可强拍" }
     fun reset() {
-        ++focusEpoch; waitAf = false; force = false; policy.reset(); locked = false; point = null
+        clearLive(); ++focusEpoch; waitAf = false; force = false; policy.reset(); locked = false; point = null
         camera?.cameraControl?.cancelFocusAndMetering(); hint = defaultHint
     }
     private fun focus(x: Float,y: Float,hold: Boolean) {
@@ -165,6 +254,7 @@ class CameraController(private val host: ComponentActivity) {
         if (busy || !ready || review != null) return
         if (locked || policy.pending || point != null || waitAf) reset()
         force = false
+        clearLive()
         val target = safeZoom(value,z.minZoomRatio,z.maxZoomRatio); desired = target
         val f = cam.cameraControl.setZoomRatio(target)
         f.addListener({ if (target == desired) runCatching { f.get() }.onSuccess {
@@ -189,14 +279,18 @@ class CameraController(private val host: ComponentActivity) {
     private fun capture() {
         val cap = shot ?: return
         if (!ready || busy || review != null || !host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
-        busy = true; force = false; waitAf = false; hint = "正在拍摄…"
+        paused=true;clearLive();busy = true; force = false; waitAf = false; hint = "正在拍摄识别…"
         val out = File(host.cacheDir,"sample-${System.currentTimeMillis()}.jpg")
         cap.takePicture(ImageCapture.OutputFileOptions.Builder(out).build(),main,object: ImageCapture.OnImageSavedCallback {
-            override fun onError(e: ImageCaptureException) { busy = false; hint = "拍摄失败：${e.message}" }
+            override fun onError(e: ImageCaptureException) { paused=false;expected=null;busy = false; hint = "拍摄失败：${e.message}" }
             override fun onImageSaved(results: ImageCapture.OutputFileResults) {
                 if (host.isDestroyed) return
                 if (flash) camera?.cameraControl?.enableTorch(false)
-                io.execute {
+                io.execute { decode(out,false) }
+            }
+        })
+    }
+    private fun decode(out:File,imported:Boolean){
                     val result = runCatching {
                         val path = out.absolutePath
                         val opt = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -209,16 +303,27 @@ class CameraController(private val host: ComponentActivity) {
                         val upright = if (degrees == 0) b else Bitmap.createBitmap(b,0,0,b.width,b.height,Matrix().apply { postRotate(degrees.toFloat()) },true)
                         upright to size
                     }
-                    main.execute {
-                        busy = false; reset()
-                        result.onSuccess { (bmp,size) -> review = bmp; photoSize = size; file = out }
-                            .onFailure { hint = "照片预览失败，请重试" }
-                    }
+        val ocr=runCatching {engine.photo(result.getOrThrow().first)}
+        main.execute {
+            if(host.isDestroyed)return@execute
+            busy=false;reset()
+            result.onSuccess { (bmp,size) ->
+                review=bmp;photoSize=size;file=if(imported)null else out
+                val r=ocr.getOrNull();val prev=expected
+                detail=r?.crop;model=r?.model.orEmpty();serial=r?.serial.orEmpty()
+                note=when {
+                    ocr.isFailure -> "识别异常：${ocr.exceptionOrNull()?.javaClass?.simpleName}，请手填"
+                    r==null -> "未定位表格，请手填或重拍"
+                    prev!=null && (prev.model!=model || prev.serial!=serial) -> "与预览不同：${prev.model} / ${prev.serial}，请核对"
+                    r.score<.90f || !Vote.valid(model,serial) -> "读数不确定，请逐字核对"
+                    prev!=null -> "三帧与成片一致，请核对后保存"
+                    else -> "请核对字母、连字符和前导零"
                 }
-            }
-        })
+            }.onFailure { paused=false;expected=null;hint="照片解码失败" }
+        }
+        if(imported)out.delete()
     }
-    fun retake() { if (!busy) { review = null; file = null; reset() } }
+    fun retake() { if (!busy) { review = null; detail=null; file?.delete(); file = null;expected=null; reset();paused=false } }
     fun export(uri: android.net.Uri) {
         val source = file ?: return
         busy = true
@@ -227,9 +332,9 @@ class CameraController(private val host: ComponentActivity) {
             main.execute {
                 busy = false
                 android.widget.Toast.makeText(host,if (result.isSuccess) "已保存原图" else "保存失败，请重试",android.widget.Toast.LENGTH_SHORT).show()
-                if (result.isSuccess) retake()
+
             }
         }
     }
-    fun close() { generation++; handler.removeCallbacksAndMessages(null); provider?.unbindAll(); io.shutdown() }
+    fun close() { generation++; handler.removeCallbacksAndMessages(null); paused=true;seq++;analysis?.clearAnalyzer();provider?.unbindAll();io.execute {engine.close()}; io.shutdown() }
 }

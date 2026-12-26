@@ -1,4 +1,4 @@
-name: Pro camera 3.0.1
+name: Pro camera 3.0.3
 on:
   push:
     branches: [scan-v3]
@@ -17,6 +17,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Verify and bundle offline recognition assets
+        run: |
+          bash download_models.sh
+          mkdir -p pro/src/main/assets
+          cp app/src/main/assets/ocr/{rec.onnx,keys.txt} pro/src/main/assets/
+          echo '28b2362ad4ab2dc38769aa72feb535e3a9ddb3fd2a7585a05920e6393b1dc7f7  pro/src/main/assets/keys.txt' | sha256sum -c -
       - name: Test and package camera
         shell: bash
         run: |
@@ -31,13 +37,13 @@ jobs:
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify "$apk"
           "$tools/aapt" dump badging "$apk" > badging.txt
-          grep -F "package: name='com.example.labelscan.pro' versionCode='301' versionName='3.0.1'" badging.txt
-          cp "$apk" LabelScan-Pro-3.0.1.apk
-          sha256sum LabelScan-Pro-3.0.1.apk > SHA256.txt
+          grep -F "package: name='com.example.labelscan.pro' versionCode='303' versionName='3.0.3'" badging.txt
+          cp "$apk" LabelScan-Pro-3.0.3.apk
+          sha256sum LabelScan-Pro-3.0.3.apk > SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: LabelScan-Pro-3.0.1
+          name: LabelScan-Pro-3.0.3
           path: |
-            LabelScan-Pro-3.0.1.apk
+            LabelScan-Pro-3.0.3.apk
             SHA256.txt
           if-no-files-found: error
