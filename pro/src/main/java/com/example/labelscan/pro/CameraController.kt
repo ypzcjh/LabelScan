@@ -200,6 +200,23 @@ class CameraController(private val host: ComponentActivity) {
             main.execute { notifyUser(if(ok) "已导出 ${data.size} 条" else "导出失败") }
         }
     }
+    fun deleteRecord(row:String){
+        if(busy || selectedBatch.isNotEmpty())return
+        val serial=row.split("  |  ").getOrNull(2).orEmpty()
+        busy=true
+        io.execute {
+            val ok=runCatching {
+                val key=records.all.entries.firstOrNull {!it.key.startsWith(prefix) && it.value==row}?.key
+                    ?: return@runCatching false
+                records.edit().remove(key).commit()
+            }.getOrDefault(false)
+            main.execute {
+                busy=false
+                if(ok){if(blocked==serial)blocked=null;rows=currentRows();notifyUser("已删除记录 $serial")}
+                else notifyUser("删除失败，请重试")
+            }
+        }
+    }
     fun checkNext(){
         val key=pending.all.keys.minOrNull()?:return
         val paths=File(host.filesDir,key)

@@ -45,6 +45,12 @@ class ReviewPolicyTest {
         assertEquals("DYC-JQ25",consensus(listOf(good,confuse,subject),t,false)?.first)
         assertNull(consensus(listOf(good,confuse),t,false))
     }
+    @Test fun knownSampleBreaksCandidateTie(){
+        val t=PlateTemplate.defaults().copy(models="DYC-JQ25")
+        val reads=listOf("DYC-JO25" to .990f,"DYC-JQ25" to .985f)
+        assertEquals("DYC-JQ25",ranked(reads,t,false).first().first)
+        assertEquals("DYC-JQ25",ranked(reads.reversed(),t,false).first().first)
+    }
     @Test fun movementResetsClock(){
         val gate=HoldGate();assertEquals(400,gate.remaining(r,100,400));assertEquals(200,gate.remaining(r,300,400))
         val moved=r.copy(lines=FloatArray(24){.025f});assertEquals(400,gate.remaining(moved,500,400));assertEquals(0,gate.remaining(moved,900,400))

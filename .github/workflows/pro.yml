@@ -1,4 +1,4 @@
-name: Pro camera 3.5.2
+name: Pro camera 3.5.3
 on:
   push:
     branches: [scan-v3]
@@ -17,6 +17,28 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Prepare optional stable signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.LABELSCAN_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.LABELSCAN_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.LABELSCAN_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.LABELSCAN_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::Stable signing secrets are not configured; this APK uses a temporary build key."
+            exit 0
+          fi
+          if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Incomplete stable signing secrets."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/labelscan.jks"
+          {
+            echo "LABELSCAN_KEYSTORE=$RUNNER_TEMP/labelscan.jks"
+            echo "LABELSCAN_STORE_PASSWORD=$STORE_PASSWORD"
+            echo "LABELSCAN_KEY_ALIAS=$KEY_ALIAS"
+            echo "LABELSCAN_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
       - name: Verify and bundle offline recognition assets
         run: |
           bash download_models.sh
@@ -36,14 +58,15 @@ jobs:
           apk=pro/build/outputs/apk/debug/pro-debug.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/apksigner" verify "$apk"
+          "$tools/apksigner" verify --print-certs "$apk" | grep -m1 'certificate SHA-256 digest'
           "$tools/aapt" dump badging "$apk" > badging.txt
-          grep -F "package: name='com.example.labelscan.pro.dual' versionCode='352' versionName='3.5.2'" badging.txt
-          cp "$apk" LabelScan-Pro-3.5.2.apk
-          sha256sum LabelScan-Pro-3.5.2.apk > SHA256.txt
+          grep -F "package: name='com.example.labelscan.pro.dual' versionCode='353' versionName='3.5.3'" badging.txt
+          cp "$apk" LabelScan-Pro-3.5.3.apk
+          sha256sum LabelScan-Pro-3.5.3.apk > SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: LabelScan-Pro-3.5.2
+          name: LabelScan-Pro-3.5.3
           path: |
-            LabelScan-Pro-3.5.2.apk
+            LabelScan-Pro-3.5.3.apk
             SHA256.txt
           if-no-files-found: error

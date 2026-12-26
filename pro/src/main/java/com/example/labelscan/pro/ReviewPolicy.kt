@@ -4,6 +4,7 @@ package com.example.labelscan.pro
 fun ranked(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):List<Pair<String,Float>> {
     val groups=input.filter {it.first.isNotBlank()}.groupBy {it.first}
     val samples=if(sn)t.numbers else t.models
+    val known=Rules.examples(samples)
     fun evidence(s:String)=groups.getValue(s).size
     fun restoresEdge(s:String)=groups.keys.any {short->
         (s.length-short.length) in 1..3 && (s.endsWith(short)||s.startsWith(short)) &&
@@ -11,7 +12,7 @@ fun ranked(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):List<Pair<
     }
     return groups.keys.sortedWith(compareByDescending<String> {t.matches(it,sn)}
         .thenByDescending {Rules.fits(it,samples,1)}
-        .thenByDescending {evidence(it)}.thenByDescending {restoresEdge(it)}
+        .thenByDescending {evidence(it)}.thenByDescending {it in known}.thenByDescending {restoresEdge(it)}
         .thenByDescending {groups.getValue(it).map {p->p.second}.average()})
         .map {groups.getValue(it).maxBy {p->p.second}}
 }
@@ -33,8 +34,9 @@ fun consensus(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):Pair<St
             ?.takeIf {t.matches(it,sn)}.orEmpty()
     }
     val groups=input.mapNotNull { (raw,score)->exact(raw).takeIf(String::isNotEmpty)?.let {it to score} }.groupBy {it.first}
+    val known=Rules.examples(if(sn)t.numbers else t.models)
     val winner=groups.entries.maxWithOrNull(compareBy<Map.Entry<String,List<Pair<String,Float>>>> {it.value.size}
-        .thenBy {it.value.map {p->p.second}.average()}) ?: return null
+        .thenBy {it.key in known}.thenBy {it.value.map {p->p.second}.average()}) ?: return null
     val votes=winner.value.size
     val high=winner.value.count {it.second>=.93f}
     val score=winner.value.map {it.second}.average().toFloat()

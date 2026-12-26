@@ -11,8 +11,21 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         minSdk = 26
         targetSdk = 34
-        versionCode = 352
-        versionName = "3.5.2"
+        versionCode = 353
+        versionName = "3.5.3"
+    }
+    val keyPath=System.getenv("LABELSCAN_KEYSTORE")
+    val stableKey=!keyPath.isNullOrBlank() && listOf("LABELSCAN_STORE_PASSWORD","LABELSCAN_KEY_ALIAS","LABELSCAN_KEY_PASSWORD").all {!System.getenv(it).isNullOrBlank()}
+    signingConfigs {
+        if(stableKey) create("stable") {
+            storeFile=file(keyPath!!)
+            storePassword=System.getenv("LABELSCAN_STORE_PASSWORD")
+            keyAlias=System.getenv("LABELSCAN_KEY_ALIAS")
+            keyPassword=System.getenv("LABELSCAN_KEY_PASSWORD")
+        }
+    }
+    buildTypes {
+        getByName("debug") { if(stableKey) signingConfig=signingConfigs.getByName("stable") }
     }
     buildFeatures { compose = true }
     compileOptions {

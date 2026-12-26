@@ -166,6 +166,7 @@ class MainActivity : ComponentActivity() {
         if(c.history){
             fun closeRecords(){if(!c.busy){c.history=false;c.selectedBatch="";c.pauseScan(false)}}
             var action by remember { mutableStateOf("") }
+            var deleting by remember { mutableStateOf<String?>(null) }
             var menu by remember { mutableStateOf(false) }
             val data=c.shownRows();val current=c.selectedBatch.isEmpty()
             AlertDialog(onDismissRequest={closeRecords()},title={Text("本机记录 · ${data.size}")},text={
@@ -183,10 +184,20 @@ class MainActivity : ComponentActivity() {
                     Text("导出后保留记录",fontSize=12.sp,color=dim)
                     if(data.isEmpty())Text("暂无记录")
                     androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max=320.dp)) {
-                        items(data.size){i->Text(data[i].replace("  |  ","\n"),Modifier.padding(vertical=8.dp));HorizontalDivider()}
+                        items(data.size){i->
+                            val line=data[i]
+                            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                                Text(line.replace("  |  ","\n"),Modifier.weight(1f).padding(vertical=8.dp))
+                                if(current)TextButton(onClick={deleting=line},enabled=!c.busy){Text("删除",color=Color(0xffff8a80))}
+                            }
+                            HorizontalDivider()
+                        }
                     }
                 }
             },dismissButton={TextButton(onClick=exportSheet,enabled=!c.busy && data.isNotEmpty()){Text("导出 Excel")}},confirmButton={TextButton(onClick={closeRecords()}){Text("返回")}})
+            deleting?.let {line->
+                AlertDialog(onDismissRequest={if(!c.busy)deleting=null},title={Text("删除单条记录？")},text={Text(line.replace("  |  ","\n"))},confirmButton={TextButton(onClick={deleting=null;c.deleteRecord(line)},enabled=!c.busy){Text("删除")}},dismissButton={TextButton(onClick={deleting=null},enabled=!c.busy){Text("取消")}})
+            }
             if(action.isNotEmpty()){
                 val archive=action=="新建批次"
                 AlertDialog(onDismissRequest={action=""},title={Text("$action？")},text={Text(if(archive)"归档 ${data.size} 条记录，历史可查。新批次从零开始。" else "永久删除本批 ${data.size} 条记录，无法恢复。历史不受影响。建议先导出。")},confirmButton={TextButton(onClick={action="";c.finishBatch(archive)}){Text(if(archive)"归档并新建" else "确认永久清空")}},dismissButton={TextButton(onClick={action=""}){Text("取消")}})
