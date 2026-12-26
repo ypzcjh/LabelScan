@@ -173,7 +173,7 @@ class MainActivity : ComponentActivity() {
                 var full by remember(bmp,c.activeTemplate.id){mutableStateOf(false)}
                 var editing by remember(bmp){mutableStateOf(false)}
                 Row(verticalAlignment=Alignment.CenterVertically){
-                    Text("核对 · ${c.photoSize}",fontSize=14.sp)
+                    Text("核对",fontSize=14.sp)
                     if(c.detail!=null)TextButton(onClick={full=!full}){Text(if(full)"看铭牌" else "看全图")}
                     if(c.file!=null)TextButton(onClick=save,enabled=!c.busy){Text("存原图")}
                     if(c.reviewing.isEmpty())TextButton(onClick={editing=true},enabled=!c.busy){Text("校正模板")}
@@ -191,6 +191,7 @@ class MainActivity : ComponentActivity() {
                     Image((if(full) bmp else c.detail?:bmp).asImageBitmap(),"拍摄结果",Modifier.fillMaxSize().graphicsLayer { scaleX=scale; scaleY=scale; translationX=offset.x; translationY=offset.y })
                 }
                 Column(Modifier.fillMaxWidth().heightIn(max=272.dp).verticalScroll(rememberScrollState()).padding(horizontal=16.dp)){
+                    if(c.timing.isNotEmpty() && c.reviewing.isEmpty())Text(c.timing,color=mint,fontSize=12.sp)
                     Text(c.note,color=Color(0xffffcf79),fontSize=13.sp)
                     OutlinedTextField(c.model,{c.model=it.uppercase()},Modifier.fillMaxWidth(),label={Text("型号")},singleLine=true,enabled=!c.busy)
                     OutlinedTextField(c.serial,{c.serial=it.uppercase()},Modifier.fillMaxWidth(),label={Text("产品编号")},singleLine=true,enabled=!c.busy)
@@ -211,7 +212,11 @@ class MainActivity : ComponentActivity() {
 @Composable private fun TemplateEditor(c:CameraController,bmp:android.graphics.Bitmap,close:()->Unit){
     val t=c.activeTemplate
     val ratio=bmp.width.toFloat()/bmp.height
-    var digits by remember {mutableStateOf(if(t.digits==0)"" else t.digits.toString())}
+    var models by remember {mutableStateOf(t.models)}
+    var numbers by remember {mutableStateOf(t.numbers)}
+    var mode by remember {mutableIntStateOf(t.mode)}
+    var rules by remember {mutableStateOf(false)}
+    val legal=Rules.examples(models).all {Rules.legal(it,false)} && Rules.examples(numbers).all {Rules.legal(it,true)}
     var name by remember {mutableStateOf(if(t.id=="default")"" else t.name)}
     var big by remember {mutableStateOf(if(t.id=="default")NormRect(.08f,.35f,.84f,.3f) else t.boxes(ratio).first())}
     var model by remember {mutableStateOf(t.model)}
@@ -220,7 +225,19 @@ class MainActivity : ComponentActivity() {
     androidx.compose.ui.window.Dialog(onDismissRequest={if(!c.busy)close()},properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)) {
         Column(Modifier.fillMaxSize().background(ink).padding(12.dp),horizontalAlignment=Alignment.CenterHorizontally) {
             OutlinedTextField(name,{name=it},label={Text("模板名称")},singleLine=true)
-            OutlinedTextField(digits,{digits=it.filter { ch->ch in '0'..'9' }.take(2)},label={Text("纯数字编号位数，留空不限")},singleLine=true)
+            TextButton(onClick={rules=true}){Text(if(models.isBlank() && numbers.isBlank())"填写型号和编号样本 · 自动分析" else "样本规则 · ${listOf("严格","智能","宽松")[mode]}")}
+            if(rules)AlertDialog(onDismissRequest={rules=false},title={Text("样本自动分析")},text={
+                Column(Modifier.verticalScroll(rememberScrollState())){
+                    Text("可填多个，用逗号或换行分隔。A 表示字母，9 表示数字。留空使用通用规则。",fontSize=13.sp)
+                    OutlinedTextField(models,{models=it.uppercase().take(512)},label={Text("型号样本")},maxLines=3)
+                    Text(Rules.summary(models),color=mint)
+                    OutlinedTextField(numbers,{numbers=it.uppercase().take(512)},label={Text("产品编号样本")},maxLines=3)
+                    Text(Rules.summary(numbers),color=mint)
+                    Row{listOf("严格","智能","宽松").forEachIndexed { i,s->TextButton(onClick={mode=i}){Text(if(i==mode)"●$s" else s)} }}
+                    Text(listOf("匹配样本格式及共有字母前缀","匹配字符结构，同结构的尾数长度可在样本范围内变化","允许样本长度上下浮动一位，仍需复读")[mode],fontSize=13.sp)
+                    if(!legal)Text("型号至少3位，编号至少5位并含数字。仅支持字母、数字和 . / _ -",color=Color.Yellow)
+                }
+            },confirmButton={TextButton(onClick={rules=false},enabled=legal){Text("完成")}})
             Text("先调大框，再框住文字。拖动移位，滑条调大小。改名另存。",fontSize=12.sp,color=dim)
             Row{listOf("铭牌","型号","编号").forEachIndexed { i,s -> TextButton(onClick={active=i}){Text(if(i==active)"● $s" else s)} }}
             Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.Center){
@@ -248,7 +265,7 @@ class MainActivity : ComponentActivity() {
             Slider(value=selected.h,onValueChange={update(selected.copy(h=it).clamp())},valueRange=.04f..1f)
             Row {
                 TextButton(onClick=close,enabled=!c.busy){Text("取消")}
-                Button(onClick={c.saveTemplate(name,big,model,serial,digits.toIntOrNull()?:0,close)},enabled=!c.busy && name.isNotBlank() && (digits.isBlank() || (digits.toIntOrNull()?:0)>=5)){Text(if(name.trim()==t.name)"更新模板" else "另存并应用")}
+                Button(onClick={c.saveTemplate(name,big,model,serial,models,numbers,mode,close)},enabled=!c.busy && name.isNotBlank() && legal){Text(if(name.trim()==t.name)"更新模板" else "另存并应用")}
             }
         }
     }

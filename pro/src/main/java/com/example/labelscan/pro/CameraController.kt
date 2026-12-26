@@ -97,16 +97,17 @@ class CameraController(private val host: ComponentActivity) {
     fun selectTemplate(id:String) {
         val selected=templateList.firstOrNull { it.id==id } ?: return
         templates.select(id);activeTemplate=selected;engine.template=selected;blocked=null;running=false;clearLive()
-        notifyUser("已切换模板：${selected.name}")
+        restoreZoom();notifyUser("已切换模板：${selected.name}")
     }
-    fun saveTemplate(name:String,plate:NormRect,modelBox:NormRect,serialBox:NormRect,digits:Int,done:()->Unit) {
+    fun saveTemplate(name:String,plate:NormRect,modelBox:NormRect,serialBox:NormRect,models:String,numbers:String,mode:Int,done:()->Unit) {
         val bmp=review?:return
         val clean=name.trim();val prior=activeTemplate
         val replace=prior.id!="default" && prior.name==clean
         if(clean.isBlank() || (!replace && templateList.any { it.name.equals(clean,true) })){notifyUser("请换一个未使用的名称");return}
         val id=if(replace) prior.id else java.util.UUID.randomUUID().toString()
         val sample=File(host.filesDir,"sample-$id.jpg")
-        val saved=PlateTemplate(id,clean,plate,modelBox,serialBox,bmp.width.toFloat()/bmp.height,digits,sample.path)
+        val saved=PlateTemplate(id,clean,plate,modelBox,serialBox,bmp.width.toFloat()/bmp.height,0,sample.path,models,numbers,mode)
+        val currentZoom=desired
         busy=true;running=false
         io.execute {
             val result=runCatching {
@@ -119,7 +120,8 @@ class CameraController(private val host: ComponentActivity) {
             main.execute {
                 busy=false
                 if(result.isFailure)notifyUser("模板写入失败") else {
-                    templateList=templates.all();activeTemplate=saved;blocked=null;clearLive()
+                    if(!replace)prefs.edit().putFloat("zoom:$id",currentZoom).apply()
+                    templateList=templates.all();activeTemplate=saved;blocked=null;clearLive();initial=read
                     model=read?.model.orEmpty();serial=read?.serial.orEmpty();detail=read?.crop
                     note="已应用 $clean · 请核对新读数";done()
                 }
@@ -208,7 +210,7 @@ class CameraController(private val host: ComponentActivity) {
                 if(imported)nextPhoto() else {
                     paused=false
                     if(outcome=="写入失败"){running=false;review=bmp;file=out;model=m;serial=n;note=outcome}
-                    else {out.delete();view?.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);notifyUser("$outcome $n · 请换下一块")}
+                    else {out.delete();if(outcome=="已保存")savedFeedback();notifyUser("$outcome $n · 请换下一块")}
                 }
             }
         }
@@ -243,7 +245,7 @@ class CameraController(private val host: ComponentActivity) {
                 val ok=vote.accept(if(policy.pending || afScanning || afMiss) null else r,now)
                 stable=vote.count
                 message=when {
-                    r==null -> "请让表格四边完整入镜"
+                    r==null -> if(activeTemplate.id=="default")"请让表格四边完整入镜" else "对齐文字并检查样本格式"
                     blocked==r.serial -> "已处理，换下一块"
                     afScanning || afMiss -> "等待镜头合焦"
                     r.score<.9f || !Vote.valid(r.model,r.serial) -> if(running) "保持稳定，将转入待核" else "请靠近或手拍复核"
@@ -262,11 +264,32 @@ class CameraController(private val host: ComponentActivity) {
     }
     fun album(uri:android.net.Uri){
         if(busy)return
-        paused=true;clearLive();busy=true;expected=null;hint="读取相册…"
+        began=SystemClock.elapsedRealtime();paused=true;clearLive();busy=true;expected=null;hint="读取相册…"
         io.execute {
             val out=File(host.cacheDir,"import-${System.currentTimeMillis()}.img")
             runCatching { requireNotNull(host.contentResolver.openInputStream(uri)).use { input->out.outputStream().use { input.copyTo(it) } }; decode(out,true) }
                 .onFailure {main.execute {busy=false;paused=false;errors++;if(batch)nextPhoto() else hint="读取照片失败"}}
+        }
+    }
+    private var initial:Reading?=null
+    private var began=0L
+    var timing by mutableStateOf("")
+    private val learning=host.getSharedPreferences("fieldCorrections",0)
+    private fun savedFeedback(){
+        view?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        runCatching {
+            val tone=android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION,45)
+            handler.postDelayed({tone.release()},250)
+            tone.startTone(android.media.ToneGenerator.TONE_PROP_ACK,100)
+        }
+    }
+    private fun learn(m:String,n:String){
+        val old=initial?:return
+        if(reviewing.isNotEmpty())return
+        for(sn in listOf(false,true)){
+            val changed=if(sn)old.serial!=n else old.model!=m
+            val key="${activeTemplate.id}:$sn"
+            learning.edit().putInt(key,(learning.getInt(key,0)+(if(changed)2 else -1)).coerceIn(0,8)).apply()
         }
     }
     fun confirm(){
@@ -279,7 +302,7 @@ class CameraController(private val host: ComponentActivity) {
             val saved=records.edit().putString(n,row).commit()
             main.execute {
                 busy=false
-                if(saved){rows=currentRows();blocked=expected?.serial?:n;val follow=reviewing.isNotEmpty();removePending();retake();if(follow&&waiting>0)checkNext();android.widget.Toast.makeText(host,"已保存 $n",android.widget.Toast.LENGTH_SHORT).show()}
+                if(saved){learn(m,n);savedFeedback();rows=currentRows();blocked=expected?.serial?:n;val follow=reviewing.isNotEmpty();removePending();retake();if(follow&&waiting>0)checkNext();android.widget.Toast.makeText(host,"已保存 $n",android.widget.Toast.LENGTH_SHORT).show()}
                 else note="保存失败，请检查存储空间"
             }
         }
@@ -338,14 +361,10 @@ class CameraController(private val host: ComponentActivity) {
                 camera = cam; shot = cap; hasFlash = cam.cameraInfo.hasFlashUnit()
                 cam.cameraInfo.torchState.observe(host) { if (id == generation) flash = it == 1 }
                 cam.cameraInfo.zoomState.observe(host) { if (id == generation) { zoom = it.zoomRatio; maximum = it.maxZoomRatio } }
-                var restored = false
                 v.previewStreamState.observe(host) { state ->
                     if (generation == id) {
                         ready = state == PreviewView.StreamState.STREAMING
-                        if (ready && !restored) {
-                            restored = true; hint = defaultHint
-                            changeZoom(prefs.getFloat("zoom",1f))
-                        }
+                        if (ready && !busy && review==null) {hint=defaultHint;restoreZoom()}
                     }
                 }
             } catch (e: Exception) { failed = true; hint = "相机启动失败：${e.message}" }
@@ -395,6 +414,22 @@ class CameraController(private val host: ComponentActivity) {
             handler.postDelayed({ complete(false) },3200)
         } catch (e: Exception) { complete(false) }
     }
+    private var zoomToken=0
+    private fun restoreZoom(){
+        val token=++zoomToken
+        val target=prefs.getFloat("zoom:${activeTemplate.id}",prefs.getFloat("zoom",1f))
+        fun attempt(n:Int){
+            if(token!=zoomToken || host.isDestroyed || review!=null || busy)return
+            val cam=camera;val z=cam?.cameraInfo?.zoomState?.value
+            if(ready && cam!=null && z!=null){
+                desired=safeZoom(target,z.minZoomRatio,z.maxZoomRatio)
+                if(kotlin.math.abs(desired-z.zoomRatio)<.03f)return
+                if(n<3)cam.cameraControl.setZoomRatio(desired) else hint="倍率恢复失败，请手动调整"
+            }
+            if(n<3)handler.postDelayed({attempt(n+1)},400)
+        }
+        attempt(0)
+    }
     fun changeZoom(value: Float) {
         val cam = camera ?: return; val z = cam.cameraInfo.zoomState.value ?: return
         if (busy || !ready || review != null) return
@@ -402,10 +437,10 @@ class CameraController(private val host: ComponentActivity) {
         force = false
         clearLive()
         val target = safeZoom(value,z.minZoomRatio,z.maxZoomRatio); desired = target
+        val token=++zoomToken
+        prefs.edit().putFloat("zoom:${activeTemplate.id}",target).apply()
         val f = cam.cameraControl.setZoomRatio(target)
-        f.addListener({ if (target == desired) runCatching { f.get() }.onSuccess {
-            prefs.edit().putFloat("zoom",target).apply()
-        }.onFailure { desired = zoom; hint = "倍率未生效，请重试" } },main)
+        f.addListener({ if (token==zoomToken) runCatching { f.get() }.onFailure { restoreZoom() } },main)
     }
     fun light() {
         val cam = camera ?: return
@@ -427,6 +462,7 @@ class CameraController(private val host: ComponentActivity) {
         if (!ready || busy || review != null || !host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
         paused=true;clearLive();busy = true; force = false; waitAf = false; hint = "正在拍摄识别…"
         val out = File(host.cacheDir,"sample-${System.currentTimeMillis()}.jpg")
+        began=SystemClock.elapsedRealtime()
         cap.takePicture(ImageCapture.OutputFileOptions.Builder(out).build(),main,object: ImageCapture.OnImageSavedCallback {
             override fun onError(e: ImageCaptureException) { paused=false;expected=null;busy = false; hint = "拍摄失败：${e.message}" }
             override fun onImageSaved(results: ImageCapture.OutputFileResults) {
@@ -449,20 +485,36 @@ class CameraController(private val host: ComponentActivity) {
                         val upright = if (degrees == 0) b else Bitmap.createBitmap(b,0,0,b.width,b.height,Matrix().apply { postRotate(degrees.toFloat()) },true)
                         upright to size
                     }
-        val ocr=runCatching {engine.photo(result.getOrThrow().first)}
+        val decoded=SystemClock.elapsedRealtime()
+        val manual=!batch && expected==null
+        val ocr=runCatching {
+            val (bmp,size)=result.getOrThrow()
+            if(manual)main.execute {
+                if(!host.isDestroyed){
+                    review=bmp;photoSize=size;model="";serial="";detail=null;initial=null
+                    timing="出图 ${decoded-began} ms";note="正在定位并识别…"
+                }
+            }
+            engine.photo(bmp){a,b->
+                if(manual)main.execute {if(review===bmp){model=a;serial=b;note="初读 · 核对中…"}}
+            }
+        }
+        val end=SystemClock.elapsedRealtime()
         main.execute {
             if(host.isDestroyed)return@execute
             busy=false;reset()
+            timing="出图 ${decoded-began} · 识别 ${end-decoded} · 总计 ${end-began} ms"
             result.onSuccess { (bmp,size) ->
                 if(batch || expected!=null){batchResult(bmp,ocr.getOrNull(),out,imported);return@execute}
                 review=bmp;photoSize=size;file=if(imported)null else out
-                val r=ocr.getOrNull();val prev=expected
+                val r=ocr.getOrNull();val prev=expected;initial=r
                 detail=r?.crop;model=r?.model.orEmpty();serial=r?.serial.orEmpty()
                 note=when {
                     ocr.isFailure -> "识别异常：${ocr.exceptionOrNull()?.javaClass?.simpleName}，请手填"
                     r==null -> "未定位表格，请手填或重拍"
                     prev!=null && (prev.model!=model || prev.serial!=serial) -> "与预览不同：${prev.model} / ${prev.serial}，请核对"
-                    r.score<.90f || !Vote.valid(model,serial) -> "读数不确定，请逐字核对"
+                    !activeTemplate.matches(model,false) || !activeTemplate.matches(serial,true) -> "与样本规则不符，请人工核对"
+                    !r.verified || r.score<.95f || !Vote.valid(model,serial) -> "读数不确定，请逐字核对"
                     prev!=null -> "三帧与成片一致，请核对后保存"
                     else -> "请核对字母、连字符和前导零"
                 }
@@ -470,7 +522,7 @@ class CameraController(private val host: ComponentActivity) {
         }
         if(imported)out.delete()
     }
-    fun retake() { if (!busy) { reviewing="";review = null; detail=null; file?.delete(); file = null;expected=null; reset();paused=false } }
+    fun retake() { if (!busy) { reviewing="";review = null; detail=null; file?.delete(); file = null;expected=null;initial=null;timing="";reset();paused=false;restoreZoom() } }
     fun export(uri: android.net.Uri) {
         val source = file ?: return
         busy = true

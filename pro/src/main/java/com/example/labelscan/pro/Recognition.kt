@@ -33,11 +33,12 @@ class Recognition(private val ctx:Context):AutoCloseable {
     }
     private val loaded by lazy { OpenCVLoader.initLocal() }
     override fun close() { if(session.isInitialized()) session.value.close() }
-    fun photo(b:Bitmap):Reading? {
+    private val learning=ctx.getSharedPreferences("fieldCorrections",0)
+    fun photo(b:Bitmap,early:((String,String)->Unit)?=null):Reading? {
         check(loaded)
         return Memory().use { m ->
             val rgba=m.mat(); val gray=m.mat(); Utils.bitmapToMat(b,rgba)
-            CV.cvtColor(rgba,gray,CV.COLOR_RGBA2GRAY); scan(gray,true)
+            CV.cvtColor(rgba,gray,CV.COLOR_RGBA2GRAY); scan(gray,true,early)
         }
     }
     fun frame(bytes:ByteArray,w:Int,h:Int,rotation:Int):Reading? {
@@ -51,26 +52,70 @@ class Recognition(private val ctx:Context):AutoCloseable {
             }
         }
     }
-    private fun scan(src:Mat,still:Boolean):Reading? = Memory().use { m ->
+    // Locate a row of tall glyphs. Keep internal punctuation and fall back on sparse rows.
+    private fun isolate(src:Mat,box:Rect,mem:Memory):Mat {
+        val dx=max(2,box.height/3);val dy=max(1,box.height/10)
+        val x=max(0,box.x-dx);val y=max(0,box.y-dy)
+        val roi=mem.keep(src.submat(y,min(src.rows(),box.y+box.height+dy),x,min(src.cols(),box.x+box.width+dx)))
+        fun fallback()=mem.keep(src.submat(box))
+        val mask=mem.mat();val stats=mem.mat()
+        CV.threshold(roi,mask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
+        val count=CV.connectedComponentsWithStats(mask,mem.mat(),stats,mem.mat())
+        val parts=(1 until count).map { i->IntArray(5).also {stats.get(i,0,it)} }.filter {
+            it[3] in (box.height*.32).toInt()..box.height && it[2]<box.height*1.2 && it[4]>=it[3]*.9 && it[0]+it[2]/2 in 1 until roi.cols()-1
+        }
+        if(parts.size<3)return fallback()
+        val h=parts.map {it[3]}.sorted()[parts.size*3/4]
+        val tall=parts.filter {it[3]>=h*.72 && it[3]<=h*1.32}
+        if(tall.size<3)return fallback()
+        val baseline=tall.map {it[1]+it[3]}.sorted()[tall.size/2]
+        val row=tall.filter {abs(it[1]+it[3]-baseline)<=h*.24}
+        if(row.size<3)return fallback()
+        val pad=max(2,h/7)
+        val start=row.minOf {it[0]};val finish=row.maxOf {it[0]+it[2]}
+        val gap=start-(box.x-x)
+        val left=max(0,start-(if(gap>h*.55)max(pad,(h*.43).roundToInt()) else pad))
+        val right=min(roi.cols(),finish+pad)
+        if(gap>h*.55 && right-left>=box.width*.42){
+            return mem.keep(src.submat(box.y,box.y+box.height,x+left,min(src.cols(),x+right+2)))
+        }
+        val top=max(0,row.minOf {it[1]}-pad);val bottom=min(roi.rows(),row.maxOf {it[1]+it[3]}+pad)
+        return if(right-left<box.width*.42)fallback() else mem.keep(roi.submat(top,bottom,left,right))
+    }
+    private fun scan(src:Mat,still:Boolean,early:((String,String)->Unit)?=null):Reading? = Memory().use { m ->
         val profile=template
+        fun readFields(image:Mat,ma:Rect,sb:Rect,lines:FloatArray,crop:Bitmap?):Reading? {
+            val a=isolate(image,ma,m);val b=isolate(image,sb,m)
+            val first=recognize(a);val second=recognize(b)
+            early?.invoke(first.first,second.first)
+            var safe=still
+            fun checkField(sn:Boolean,box:Rect,field:Mat,one:Pair<String,Float>):Pair<String,Float> {
+                val valid=profile.matches(one.first,sn)
+                if(!still)return one
+                val frequent=learning.getInt("${profile.id}:$sn",0)>=2
+                val known=if(sn)profile.numbers.isNotBlank() else profile.models.isNotBlank()
+                if(valid && known && !frequent && profile.mode==1 && one.second>=.985f)return one
+                val other=recognize(if(valid && known && !frequent)field else m.keep(image.submat(box)),1.35)
+                if(!valid || other.first!=one.first || other.second<.95f || (profile.mode==2 && !Rules.fits(one.first,if(sn)profile.numbers else profile.models,1)))safe=false
+                return if(!valid && profile.matches(other.first,sn))other else one
+            }
+            val model=checkField(false,ma,a,first);val serial=checkField(true,sb,b,second)
+            val ok=profile.matches(model.first,false) && profile.matches(serial.first,true)
+            if(!still && !ok && profile.id!="default")return null
+            return Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,safe && ok)
+        }
         if(profile.id!="default") {
             val boxes=profile.boxes(src.cols().toFloat()/src.rows())
-            fun region(r:NormRect):Mat {
+            fun region(r:NormRect):Rect {
                 val x=(r.x*src.cols()).toInt().coerceIn(0,src.cols()-1)
                 val y=(r.y*src.rows()).toInt().coerceIn(0,src.rows()-1)
-                return m.keep(src.submat(Rect(x,y,(r.w*src.cols()).roundToInt().coerceIn(1,src.cols()-x),(r.h*src.rows()).roundToInt().coerceIn(1,src.rows()-y))))
+                return Rect(x,y,(r.w*src.cols()).roundToInt().coerceIn(1,src.cols()-x),(r.h*src.rows()).roundToInt().coerceIn(1,src.rows()-y))
             }
             val a=region(boxes[1]);val b=region(boxes[2])
-            if(min(a.rows(),b.rows())<8)return@use null
-            val model=recognize(a);val sn=recognize(b)
-            val valid=Vote.valid(model.first,sn.first) && profile.accepts(sn.first)
-            if(!still && !valid)return@use null
-            val verified=still && valid && listOf(a to model,b to sn).all { (field,read)->
-                val other=recognize(field,1.35);other.first==read.first && other.second>=.95f
-            }
+            if(min(a.height,b.height)<8)return@use null
             val lines=boxes.flatMap { r->listOf(r.x,r.y,r.x+r.w,r.y,r.x+r.w,r.y+r.h,r.x,r.y+r.h) }.toFloatArray()
-            val crop=if(still){val p=region(boxes[0]);Bitmap.createBitmap(p.cols(),p.rows(),Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(p,it) }}else null
-            return@use Reading(model.first,sn.first,min(model.second,sn.second),lines,crop,verified)
+            val crop=if(still){val p=m.keep(src.submat(region(boxes[0])));Bitmap.createBitmap(p.cols(),p.rows(),Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(p,it) }}else null
+            return@use readFields(src,a,b,lines,crop)
         }
         val scale=720.0/src.cols();val small=m.mat()
         CV.resize(src,small,Size(720.0,round(src.rows()*scale)),0.0,0.0,CV.INTER_AREA)
@@ -137,15 +182,8 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val coords=m.keep(MatOfPoint2f(*boxes.flatMap { listOf(it.tl(),Point(it.br().x,it.tl().y),it.br(),Point(it.tl().x,it.br().y)) }.toTypedArray()))
         val mapped=m.keep(MatOfPoint2f());Core.perspectiveTransform(coords,mapped,m.keep(t.inv()))
         val lines=mapped.toArray().flatMap { listOf((it.x/src.cols()).toFloat(),(it.y/src.rows()).toFloat()) }.toFloatArray()
-        val model=recognize(m.keep(plate.submat(boxes[1])))
-        val serial=recognize(m.keep(plate.submat(boxes[2])))
-        val verified=if(still && Vote.valid(model.first,serial.first)) {
-            val a=recognize(m.keep(plate.submat(boxes[1])),1.35)
-            val b=recognize(m.keep(plate.submat(boxes[2])),1.35)
-            a.first==model.first && b.first==serial.first && min(a.second,b.second)>=.95f
-        } else false
         val crop=if(still) Bitmap.createBitmap(1000,460,Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(plate,it) } else null
-        Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,verified)
+        readFields(plate,boxes[1],boxes[2],lines,crop)
     }
     private fun recognize(field:Mat,ratio:Double=1.5):Pair<String,Float> = Memory().use { m ->
         val norm=m.mat();Core.normalize(field,norm,0.0,255.0,Core.NORM_MINMAX)
