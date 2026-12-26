@@ -83,7 +83,8 @@ class Recognition(private val ctx:Context):AutoCloseable {
         if(row.size<3)return fallback()
         val pad=max(2,h/7)
         val start=row.minOf {it[0]};val finish=row.maxOf {it[0]+it[2]}
-        val left=max(0,start-pad);val right=min(roi.cols(),finish+pad)
+        // A detached leading glyph may have missed the baseline filter.
+        val left=min(box.x-x,max(0,start-pad));val right=min(roi.cols(),finish+pad)
         val top=max(0,row.minOf {it[1]}-pad);val bottom=min(roi.rows(),row.maxOf {it[1]+it[3]}+pad)
         return if(right-left<box.width*.42)fallback() else mem.keep(roi.submat(top,bottom,left,right))
     }
@@ -95,9 +96,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
             val regions=mutableListOf<Pair<Rect,Rect>>()
             val inkMask=m.mat();CV.threshold(image,inkMask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
             fun protect(box:Rect):Mat {
-                val row=isolate(image,box,m)
-                val offset=Point();row.locateROI(Size(),offset)
-                var x=offset.x.toInt();var y=offset.y.toInt();var right=x+row.cols();var bottom=y+row.rows()
+                var x=box.x;var y=box.y;var right=x+box.width;var bottom=y+box.height
                 val mask=inkMask
                 val dx=max(2,box.height/3);val dy=max(2,box.height/8)
                 // Search for clean margins, but do not follow a table rule indefinitely.
@@ -125,7 +124,8 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 if(dev.toArray()[0]<5.0)clear=false
                 return result
             }
-            val a=protect(ma);val b=protect(sb)
+            val a=m.keep(image.submat(ma));val b=m.keep(image.submat(sb))
+            protect(ma);protect(sb)
             val attempts=mutableListOf<Pair<String,Bitmap>>()
             fun runField(sn:Boolean,label:String,mat:Mat,scale:Double):Pair<String,Float>{
                 var input:Bitmap?=null
@@ -138,30 +138,29 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 }
                 return result
             }
-            val first=runField(false,"主体",a,1.5);val second=runField(true,"主体",b,1.5)
+            val first=runField(false,"全框",a,1.35);val second=runField(true,"全框",b,1.35)
             early?.invoke(first.first,second.first)
             var safe=still && clear && tracked
             fun checkField(sn:Boolean,box:Rect,field:Mat,one:Pair<String,Float>):Pair<String,Float> {
-                val valid=profile.matches(one.first,sn)
-                if(!still){
-                    if(valid && one.second>=.90f)return one
-                    val full=runField(sn,"全框",m.keep(image.submat(box)),1.35)
-                    return if(profile.matches(full.first,sn))full else one
+                val guard=regions[if(sn)1 else 0].second
+                val edge=box.x-guard.x>max(2,box.height/18) ||
+                    guard.x+guard.width-box.x-box.width>max(2,box.height/18)
+                if(!still && profile.matches(one.first,sn) && one.second>=.90f && !edge)return one
+                val enhanced=m.mat();CV.equalizeHist(field,enhanced)
+                val other=runField(sn,"增强",enhanced,1.5)
+                val agree=doubleReadOk(one,other,profile,sn)
+                if(!agree)safe=false
+                val frequent=still && learning.getInt("${profile.id}:$sn",0)>=2
+                if(agree && !frequent && !edge && clear){
+                    options.add(listOf(one.first));return one.first to minOf(one.second,other.second)
                 }
-                val frequent=learning.getInt("${profile.id}:$sn",0)>=2
-                val whole=m.keep(image.submat(box))
-                val other=runField(sn,"全框",whole,1.35)
-                val disagree=other.first!=one.first
-                val weak=!valid || disagree || other.second<.95f || one.second<.95f
-                if(weak || (profile.mode==2 && !Rules.fits(one.first,if(sn)profile.numbers else profile.models,1)))safe=false
-                if(!weak && !frequent && clear){options.add(listOf(one.first));return one}
-                val enhanced=m.mat();CV.equalizeHist(whole,enhanced)
-                val third=runField(sn,"增强",enhanced,1.5)
+                val third=runField(sn,"主体",isolate(image,box,m),1.5)
+                if(!still)return ranked(listOf(one,other,third),profile,sn).firstOrNull()?:one
                 val margin=max(3,box.height*2/3)
-                val wider=m.keep(image.submat(box.y,box.y+box.height,max(0,box.x-margin),min(image.cols(),box.x+box.width+margin/2)))
+                val wider=m.keep(image.submat(guard.y,guard.y+guard.height,max(0,box.x-margin),min(image.cols(),box.x+box.width+margin/2)))
                 val fourth=runField(sn,"扩边",wider,1.5)
                 val results=listOf(one,other,third,fourth)
-                if(results.any {it.first!=one.first})safe=false
+                if(results.any {it.first!=one.first || it.second<.95f})safe=false
                 val order=ranked(results,profile,sn)
                 options.add(order.map {it.first})
                 return order.firstOrNull()?:one

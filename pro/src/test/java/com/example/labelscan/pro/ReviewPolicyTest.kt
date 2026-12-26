@@ -16,6 +16,17 @@ class ReviewPolicyTest {
         assertEquals("2438261226003",ranked(a,t.copy(serialPrefix="C"),true).first().first)
         assertTrue(ranked(a,t,true).none {it.first.startsWith("C")})
     }
+    @Test fun fullAndEnhancedMustAgree(){
+        val a="C2438261226003" to .983f
+        val b="2438261226003" to .995f
+        assertTrue(doubleReadOk(a,a,t,true))
+        assertFalse(doubleReadOk(a,b,t,true))
+        assertFalse(doubleReadOk(b,b,t.copy(serialPrefix="C"),true))
+        assertFalse(doubleReadOk(b,b,t.copy(mode=2,numbers=a.first),true))
+        assertFalse(doubleReadOk(a,a.first to .949f,t,true))
+        assertFalse(doubleReadOk("型号DYC-JQ25" to .99f,"型号DYC-JQ25" to .99f,t,false))
+        assertTrue(doubleReadOk(r.model to .991f,r.model to .95f,t,false))
+    }
     @Test fun movementResetsClock(){
         val gate=HoldGate();assertEquals(400,gate.remaining(r,100,400));assertEquals(200,gate.remaining(r,300,400))
         val moved=r.copy(lines=FloatArray(24){.025f});assertEquals(400,gate.remaining(moved,500,400));assertEquals(0,gate.remaining(moved,900,400))

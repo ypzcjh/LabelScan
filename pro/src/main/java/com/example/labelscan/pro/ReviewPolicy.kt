@@ -16,6 +16,11 @@ fun ranked(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):List<Pair<
         .map {groups.getValue(it).maxBy {p->p.second}}
 }
 
+// A second rendering of the same field must agree before we skip recovery.
+fun doubleReadOk(full:Pair<String,Float>, enhanced:Pair<String,Float>, t:PlateTemplate, sn:Boolean):Boolean =
+    full.first==enhanced.first && minOf(full.second,enhanced.second)>=.95f && t.matches(full.first,sn) &&
+        (t.mode!=2 || Rules.fits(full.first,if(sn)t.numbers else t.models,1))
+
 class HoldGate {
     private var anchor:Reading?=null
     private var start=0L

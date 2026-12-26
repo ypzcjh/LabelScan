@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera" android:required="true"/>
-    <application android:allowBackup="false" android:label="铭牌稳扫 Pro" android:icon="@drawable/pro_icon" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:allowBackup="false" android:label="铭牌双读 Pro" android:icon="@drawable/pro_icon" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:screenOrientation="portrait" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
