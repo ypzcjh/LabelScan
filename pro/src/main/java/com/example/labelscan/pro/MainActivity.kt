@@ -129,13 +129,13 @@ class MainActivity : ComponentActivity() {
             fun finish(){c.diagnostics=false;c.pauseScan(false)}
             AlertDialog(onDismissRequest={finish()},title={Text("连扫设置与诊断")},text={
                 Column(Modifier.verticalScroll(rememberScrollState())){
-                    Text("连续一致 ${c.frames} 帧 · 默认 2 帧")
+                    Text("连续一致 ${c.frames} 帧 · 默认 1 帧（快速）")
                     Row {for(i in 1..5) Box(Modifier.weight(1f).height(48.dp).background(if(i==c.frames)mint else panel).clickable {c.configure(i,c.interval)},contentAlignment=Alignment.Center){Text("$i",color=if(i==c.frames)ink else Color.White)}}
                     Text("最短间隔（毫秒）",Modifier.padding(top=12.dp))
                     Row {for(i in listOf(100,150,200,240,300))Box(Modifier.weight(1f).height(48.dp).background(if(i==c.interval)mint else panel).clickable {c.configure(c.frames,i)},contentAlignment=Alignment.Center){Text("$i",color=if(i==c.interval)ink else Color.White,fontSize=13.sp)}}
                     Text("稳定时间（毫秒）",Modifier.padding(top=12.dp))
                     Row {for(i in listOf(0,200,400,600,800))Box(Modifier.weight(1f).height(48.dp).background(if(i==c.hold)mint else panel).clickable {c.setHoldTime(i)},contentAlignment=Alignment.Center){Text(if(i==0)"立即" else "$i",color=if(i==c.hold)ink else Color.White,fontSize=13.sp)}}
-                    Text("稳定时间与帧数同时计算。移动、失焦或读数变化后重新计时。",fontSize=13.sp)
+                    Text("默认 1 帧 + 立即触发；成片仍做全框/保护框复核，异常才转待核。担心误拍可调回 2 帧、200～400ms。",fontSize=13.sp)
                     Row(Modifier.fillMaxWidth().padding(top=12.dp),verticalAlignment=Alignment.CenterVertically){
                         Column(Modifier.weight(1f)) {
                             Text("增强识别（低光辅助）",fontSize=14.sp)

@@ -52,8 +52,8 @@ class CameraController(private val host: ComponentActivity) {
     var failed by mutableStateOf(false)
     var diagnostics by mutableStateOf(false)
     var enhance by mutableStateOf(prefs.getBoolean("enhance",false));private set
-    var frames by mutableIntStateOf(prefs.getInt("frames",2).coerceIn(1,5));private set
-    var interval by mutableIntStateOf(prefs.getInt("interval",150));private set
+    var frames by mutableIntStateOf(prefs.getInt("frames",1).coerceIn(1,5));private set
+    var interval by mutableIntStateOf(prefs.getInt("interval",100));private set
     fun changeEnhance(value:Boolean){enhance=value;prefs.edit().putBoolean("enhance",value).apply();engine.enhance=value;clearLive()}
     fun configure(n:Int,ms:Int){
         frames=n.coerceIn(1,5);interval=ms.coerceIn(100,300)
@@ -130,7 +130,7 @@ class CameraController(private val host: ComponentActivity) {
     private var before=0
     private var queuedBefore=0
     private val gate=HoldGate()
-    var hold by mutableIntStateOf(prefs.getInt("hold",400));private set
+    var hold by mutableIntStateOf(prefs.getInt("hold",0));private set
     var remaining by mutableIntStateOf(0);private set
     fun setHoldTime(ms:Int){hold=ms.coerceIn(0,800);prefs.edit().putInt("hold",hold).apply();clearLive()}
     var choices by mutableStateOf<List<List<String>>>(emptyList())
