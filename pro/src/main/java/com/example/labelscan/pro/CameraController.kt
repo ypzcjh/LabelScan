@@ -555,18 +555,9 @@ class CameraController(private val host: ComponentActivity) {
                         upright to size
                     }
         val decoded=SystemClock.elapsedRealtime()
-        val manual=!batch && expected==null
         val ocr=runCatching {
             val (bmp,size)=result.getOrThrow()
-            if(manual)main.execute {
-                if(!host.isDestroyed){
-                    review=bmp;photoSize=size;model="";serial="";detail=null;initial=null
-                    timing="出图 ${decoded-began} ms";note="正在定位并识别…"
-                }
-            }
-            engine.photo(bmp){a,b->
-                if(manual)main.execute {if(review===bmp){model=a;serial=b;note="初读 · 核对中…"}}
-            }
+            engine.photo(bmp)
         }
         val end=SystemClock.elapsedRealtime()
         main.execute {
@@ -575,9 +566,13 @@ class CameraController(private val host: ComponentActivity) {
             timing="出图 ${decoded-began} · 识别 ${end-decoded} · 总计 ${end-began} ms"
             result.onSuccess { (bmp,size) ->
                 if(batch || expected!=null){batchResult(bmp,ocr.getOrNull(),out,imported);return@execute}
-                review=bmp;photoSize=size;file=if(imported)null else out
                 val r=ocr.getOrNull();val prev=expected;initial=r;choices=r?.options.orEmpty();proof=r?.proof;suggestion=null
                 detail=r?.crop;model=r?.model.orEmpty();serial=r?.serial.orEmpty()
+                file=if(imported)null else out
+                val reliable=!imported && r!=null && r.verified && r.score>=.95f && Vote.valid(model,serial) &&
+                    activeTemplate.matches(model,false) && activeTemplate.matches(serial,true)
+                if(reliable){saveQuick(model,serial,bmp,size);return@execute}
+                review=bmp;photoSize=size
                 note=when {
                     ocr.isFailure -> "识别异常：${ocr.exceptionOrNull()?.javaClass?.simpleName}，请手填"
                     r==null -> "未定位表格，请手填或重拍"
@@ -590,6 +585,22 @@ class CameraController(private val host: ComponentActivity) {
             }.onFailure { paused=false;expected=null;errors++;if(batch)nextPhoto() else hint="照片解码失败" }
         }
         if(imported)out.delete()
+    }
+    private fun saveQuick(m:String,n:String,bmp:Bitmap,size:String){
+        val row=java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date())+"  |  $m  |  $n"
+        busy=true
+        io.execute {
+            val duplicate=records.contains(n)
+            val saved=!duplicate && records.edit().putString(n,row).commit()
+            main.execute {
+                busy=false
+                when {
+                    duplicate -> {blocked=n;retake();notifyUser("编号 $n 已保存，未重复写入")}
+                    saved -> {learn(m,n);rows=currentRows();blocked=n;savedFeedback();retake();notifyUser("已保存 $n")}
+                    else -> {review=bmp;photoSize=size;note="保存失败，请检查存储空间"}
+                }
+            }
+        }
     }
     fun retake() { if (!busy) { reviewing="";review = null; detail=null; file?.delete(); file = null;expected=null;initial=null;choices=emptyList();proof=null;suggestion=null;timing="";reset();paused=false;restoreZoom() } }
     fun export(uri: android.net.Uri) {
