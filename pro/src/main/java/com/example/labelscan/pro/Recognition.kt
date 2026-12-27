@@ -129,15 +129,13 @@ class Recognition(private val ctx:Context):AutoCloseable {
             var safe=still && clear && tracked
             fun checkField(sn:Boolean,box:Rect,guarded:Pair<Rect,Mat>,one:Pair<String,Float>):Pair<String,Float> {
                 val guard=guarded.first
-                val edge=box.x-guard.x>max(2,box.height/18) ||
-                    guard.x+guard.width-box.x-box.width>max(2,box.height/18)
-                if(!still && profile.matches(one.first,sn) && one.second>=.90f && !edge)return one
+                if(!still && profile.matches(one.first,sn) && one.second>=.90f)return one
                 val frequent=still && learning.getInt("${profile.id}:$sn",0)>=2
                 // Confirm on an outward-expanded protection box, never an
                 // inward crop that could drop faint leading or trailing glyphs.
                 val second=runField(sn,"保护框",guarded.second,1.5)
                 val agree=doubleReadOk(one,second,profile,sn)
-                if(agree && !frequent && !edge && clear){
+                if(agree && !frequent && clear){
                     options.add(listOf(one.first));return one.first to minOf(one.second,second.second)
                 }
                 val reads=mutableListOf(one,second)
@@ -145,11 +143,14 @@ class Recognition(private val ctx:Context):AutoCloseable {
                     val enhanced=m.mat();CV.equalizeHist(guarded.second,enhanced)
                     reads.add(runField(sn,"增强",enhanced,1.5))
                 }
-                val wider=expandedWindow(image,box,guard,m)
-                if(wider!=null)reads.add(runField(sn,"扩边",wider.second,1.5))
+                // Fixed-margin expansion adds labels and table rules, so only
+                // spend it on fields that actually disagree or were corrected before.
+                if(!agree || frequent){
+                    val wider=expandedWindow(image,box,guard,m)
+                    if(wider!=null)reads.add(runField(sn,"扩边",wider.second,1.5))
+                }
                 val order=ranked(reads,profile,sn)
-                val needThird=(edge || frequent) && reads.size<3
-                val accepted=if(needThird)null else consensus(reads,profile,sn)
+                val accepted=consensus(reads,profile,sn)
                 if(accepted==null)safe=false
                 options.add(order.map {it.first}.filter {profile.matches(it,sn)})
                 return accepted?:order.firstOrNull()?:one
@@ -165,7 +166,9 @@ class Recognition(private val ctx:Context):AutoCloseable {
                     mark(old,Scalar(255.0,176.0,50.0,255.0));mark(new,Scalar(20.0,220.0,165.0,255.0))
                 }
                 val sample=Bitmap.createBitmap(overlay.cols(),overlay.rows(),Bitmap.Config.ARGB_8888);Utils.matToBitmap(overlay,sample)
-                attempts.add(0,"橙：初始框  绿：保护后 · ${if(tracked)"已定位" else "固定框回退"}" to sample)
+                val reasons=listOfNotNull(if(!clear)"清晰度/边缘" else null,if(!tracked)"未定位" else null,if(!ok)"不符合模板规则" else null)
+                val verdict=if(safe && ok && reasons.isEmpty())"判定通过" else "需核对"+(if(reasons.isEmpty())"（读数冲突）" else "："+reasons.joinToString("、"))
+                attempts.add(0,"橙：初始框  绿：保护后 · clear=${if(clear)"是" else "否"} · ${verdict}" to sample)
             }
             return Reading(model.first,serial.first,min(model.second,serial.second),lines,crop,safe && ok,if(still)proofSheet(attempts) else null,options,clear,tracked)
         }
