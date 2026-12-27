@@ -51,6 +51,16 @@ class ReviewPolicyTest {
         assertEquals("DYC-JQ25",ranked(reads,t,false).first().first)
         assertEquals("DYC-JQ25",ranked(reads.reversed(),t,false).first().first)
     }
+    @Test fun partialLabelPrefixesSupportExactRead(){
+        val model="DYC-JQ25" to .993f
+        val modelReads=listOf(model,"号DYC-JQ25" to .936f,"型号DYC-JQ25" to .914f)
+        assertEquals("DYC-JQ25",consensus(modelReads,t,false)?.first)
+        val serial="C2438261226003" to .996f
+        val serialReads=listOf(serial,"编C2438261226003" to .972f,"品银C2438261226003" to .936f)
+        assertEquals("C2438261226003",consensus(serialReads,t,true)?.first)
+        assertNull(consensus(listOf("编C2438261226003" to .99f,"编C2438261226003" to .98f),t,true))
+        assertNull(consensus(listOf(serial,"编C2438261226" to .992f),t,true))
+    }
     @Test fun trimmedReadCannotOutvoteCompleteRead(){
         val full="C2438261226003" to .984f
         val short="C2438261226" to .992f

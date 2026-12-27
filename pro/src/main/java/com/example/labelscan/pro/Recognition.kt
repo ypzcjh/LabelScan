@@ -151,7 +151,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 val needThird=(edge || frequent) && reads.size<3
                 val accepted=if(needThird)null else consensus(reads,profile,sn)
                 if(accepted==null)safe=false
-                options.add(order.map {it.first})
+                options.add(order.map {it.first}.filter {profile.matches(it,sn)})
                 return accepted?:order.firstOrNull()?:one
             }
             val model=checkField(false,ma,guardedA,first);val serial=checkField(true,sb,guardedB,second)

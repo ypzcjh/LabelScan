@@ -26,30 +26,41 @@ fun doubleReadOk(full:Pair<String,Float>, enhanced:Pair<String,Float>, t:PlateTe
 // label may support an agreed value, but never substitutes for exact votes.
 fun consensus(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):Pair<String,Float>? {
     fun exact(raw:String):String=raw.trim().uppercase().takeIf {t.matches(it,sn)}.orEmpty()
-    fun unlabeled(raw:String):String {
+    // Drop whatever printed label or noise OCR read ahead of the value.
+    fun stripped(raw:String):String {
         val value=raw.trim().uppercase()
         if(exact(value).isNotEmpty())return ""
-        val labels=if(sn)listOf("产品编号","产品编","品编号","品编","编号","序列号") else listOf("产品型号","型号","机型")
-        return labels.firstOrNull {value.startsWith(it)}?.let {value.drop(it.length).trim()}
-            ?.takeIf {t.matches(it,sn)}.orEmpty()
+        for(i in 1 until value.length){
+            val suffix=value.substring(i)
+            if(t.matches(suffix,sn))return suffix
+        }
+        return ""
     }
-    val groups=input.mapNotNull { (raw,score)->exact(raw).takeIf(String::isNotEmpty)?.let {it to score} }.groupBy {it.first}
+    val exacts=input.mapNotNull { (raw,score)->exact(raw).takeIf(String::isNotEmpty)?.let {it to score} }
+    val supports=input.mapNotNull { (raw,score)->if(score>=.93f)stripped(raw).takeIf(String::isNotEmpty)?.let {it to score} else null }
+    if(exacts.isEmpty())return null
+    val exactGroups=exacts.groupBy {it.first}
+    val supportGroups=supports.groupBy {it.first}
+    val candidates=exactGroups.keys+supportGroups.keys
     val known=Rules.examples(if(sn)t.numbers else t.models)
-    val winner=groups.entries.maxWithOrNull(compareBy<Map.Entry<String,List<Pair<String,Float>>>> {it.value.size}
-        .thenBy {it.key in known}.thenBy {it.value.map {p->p.second}.average()}) ?: return null
-    val votes=winner.value.size
-    val high=winner.value.count {it.second>=.93f}
-    val score=winner.value.map {it.second}.average().toFloat()
-    val support=input.count { (raw,s)->s>=.93f && unlabeled(raw)==winner.key }
-    val agrees=votes>=2 && high>=2 && score>=.93f &&
-        (if(input.size>=4)votes+support>=3 else true)
+    fun weight(value:String)=(exactGroups[value]?.size?:0)+(supportGroups[value]?.size?:0)
+    fun mean(value:String)=(exactGroups[value].orEmpty()+supportGroups[value].orEmpty()).map {it.second}.average()
+    val winner=candidates.maxWithOrNull(compareBy<String> {weight(it)}.thenBy {exactGroups[it]?.size?:0}
+        .thenBy {it in known}.thenBy {mean(it)}) ?: return null
+    val votes=exactGroups[winner]?.size?:0
+    val supportCount=supportGroups[winner]?.size?:0
+    val total=votes+supportCount
+    val high=exactGroups[winner].orEmpty().count {it.second>=.93f}+supportCount
+    val score=exactGroups[winner]?.map {it.second}?.average()?.toFloat()?:0f
+    val agrees=votes>=1 && total>=2 && high>=2 && score>=.93f &&
+        (if(input.size>=4)total>=3 else true)
     // A trimmed read must never outvote a valid complete observation.
-    val shortened=groups.keys.any {value->
-        value.length in (winner.key.length+1)..(winner.key.length+3) &&
-            (value.startsWith(winner.key)||value.endsWith(winner.key))
+    val shortened=candidates.any {value->
+        value.length in (winner.length+1)..(winner.length+3) &&
+            (value.startsWith(winner)||value.endsWith(winner))
     }
-    val qualifies=agrees && !shortened && (t.mode!=2 || Rules.fits(winner.key,if(sn)t.numbers else t.models,1))
-    return if(qualifies)winner.key to score else null
+    val qualifies=agrees && !shortened && (t.mode!=2 || Rules.fits(winner,if(sn)t.numbers else t.models,1))
+    return if(qualifies)winner to score else null
 }
 
 class HoldGate {
