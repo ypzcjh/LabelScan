@@ -195,6 +195,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val dst=m.keep(MatOfPoint2f(Point(),Point(999.0,0.0),Point(999.0,459.0),Point(0.0,459.0)))
         val candidate=m.mat();val dark=m.mat();val values=ByteArray(460000)
         var best=0.0; var chosen:Array<Point>?=null
+        var weak=0.0; var weakCorners:Array<Point>?=null
         var near=Double.MAX_VALUE;var alternative:Array<Point>?=null
         val guide=profile.boxes(src.cols().toFloat()/src.rows())[0]
         for(mask in listOf(edge,adaptive)) {
@@ -229,11 +230,19 @@ class Recognition(private val ctx:Context):AutoCloseable {
                     val vertical=(405..449).maxOf { x -> (145..349).count { values[it*1000+x].toInt()!=0 } }/205.0
                     val score=bars.sum()+vertical+.45*(row(0,13)+row(446,459))
                     if(score>best && bars.min()>.4 && vertical>.4) { best=score;chosen=corners }
+                    // Keep the best geometry even when thin table rules are weak;
+                    // OCR and template validation decide whether it is usable.
+                    if(profile.id=="default" && score>weak){ weak=score;weakCorners=corners }
                 }
             } finally { contours.forEach { it.release() } }
             if(best>4.8) break
         }
-        val corners=(if(best>=3.05)chosen else alternative) ?: return@use fallback()
+        val weakOnly=best<3.05 && profile.id=="default" && weakCorners!=null
+        val corners=(when {
+            best>=3.05 -> chosen
+            profile.id=="default" -> weakCorners
+            else -> alternative
+        }) ?: return@use fallback()
         val original=m.keep(MatOfPoint2f(*corners.map { Point(it.x/scale,it.y/scale) }.toTypedArray()))
         val t=m.keep(CV.getPerspectiveTransform(original,dst));val plate=m.mat()
         CV.warpPerspective(src,plate,t,Size(1000.0,460.0))
@@ -249,7 +258,13 @@ class Recognition(private val ctx:Context):AutoCloseable {
         val mapped=m.keep(MatOfPoint2f());Core.perspectiveTransform(coords,mapped,m.keep(t.inv()))
         val lines=mapped.toArray().flatMap { listOf((it.x/src.cols()).toFloat(),(it.y/src.rows()).toFloat()) }.toFloatArray()
         val crop=if(still) Bitmap.createBitmap(1000,460,Bitmap.Config.ARGB_8888).also { Utils.matToBitmap(plate,it) } else null
-        readFields(plate,boxes[1],boxes[2],lines,crop)
+        val reading=readFields(plate,boxes[1],boxes[2],lines,crop)
+        if(weakOnly){
+            val usable=reading!=null && profile.matches(reading.model,false) && profile.matches(reading.serial,true) &&
+                reading.score>=.95f && Vote.valid(reading.model,reading.serial)
+            if(!usable) return@use fallback()
+        }
+        reading
     }
     private fun recognize(field:Mat,ratio:Double,inspect:(Mat)->Unit):Pair<String,Float> = Memory().use { m ->
         val norm=m.mat();Core.normalize(field,norm,0.0,255.0,Core.NORM_MINMAX)
