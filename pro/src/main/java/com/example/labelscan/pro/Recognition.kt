@@ -212,8 +212,10 @@ class Recognition(private val ctx:Context):AutoCloseable {
                     // Irregular corners or a fold in the photo can add vertices;
                     // simplify the convex hull until it becomes a clean quad.
                     if(shapes.isEmpty()){
-                        val hull=m.keep(MatOfPoint());CV.convexHull(co,hull)
-                        val hullLine=m.keep(MatOfPoint2f(*hull.toArray()));val perimeter=CV.arcLength(hullLine,true)
+                        val hullIdx=MatOfInt();CV.convexHull(co,hullIdx)
+                        val idx=hullIdx.toArray();hullIdx.release()
+                        val sourcePts=co.toArray();val hullPts=Array(idx.size){sourcePts[idx[it]]}
+                        val hullLine=m.keep(MatOfPoint2f(*hullPts));val perimeter=CV.arcLength(hullLine,true)
                         for(eps in doubleArrayOf(.03,.04,.05,.06,.08,.10)){
                             val hq=m.keep(MatOfPoint2f());CV.approxPolyDP(hullLine,hq,eps*perimeter,true)
                             if(hq.total()==4L && CV.isContourConvex(m.keep(MatOfPoint(*hq.toArray())))){shapes.add(hq.toArray());break}
