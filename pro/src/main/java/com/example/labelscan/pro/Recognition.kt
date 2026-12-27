@@ -63,62 +63,16 @@ class Recognition(private val ctx:Context):AutoCloseable {
             }
         }
     }
-    // Locate a row of tall glyphs. Keep internal punctuation and fall back on sparse rows.
-    private fun isolate(src:Mat,box:Rect,mem:Memory):Mat {
-        val dx=max(3,box.height);val dy=max(2,box.height/10)
-        val x=max(0,box.x-dx);val y=max(0,box.y-dy)
-        val roi=mem.keep(src.submat(y,min(src.rows(),box.y+box.height+dy),x,min(src.cols(),box.x+box.width+dx)))
-        fun fallback()=mem.keep(src.submat(box))
-        val mask=mem.mat();val stats=mem.mat()
-        CV.threshold(roi,mask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
-        val count=CV.connectedComponentsWithStats(mask,mem.mat(),stats,mem.mat())
-        val parts=(1 until count).map { i->IntArray(5).also {stats.get(i,0,it)} }.filter {
-            it[3] in (box.height*.32).toInt()..box.height && it[2]<box.height*1.2 && it[4]>=it[3]*.9 && it[0]+it[2]/2 in 1 until roi.cols()-1
-        }
-        if(parts.size<3)return fallback()
-        val h=parts.map {it[3]}.sorted()[parts.size*3/4]
-        val tall=parts.filter {it[3]>=h*.72 && it[3]<=h*1.32}
-        if(tall.size<3)return fallback()
-        val baseline=tall.map {it[1]+it[3]}.sorted()[tall.size/2]
-        val row=tall.filter {abs(it[1]+it[3]-baseline)<=h*.24 && it[3]>=box.height*.46}
-        if(row.size<3)return fallback()
-        val pad=max(2,h/7)
-        val start=row.minOf {it[0]};val finish=row.maxOf {it[0]+it[2]}
-        // A detached leading glyph may have missed the baseline filter.
-        val left=min(box.x-x,max(0,start-pad));val right=min(roi.cols(),finish+pad)
-        val top=max(0,row.minOf {it[1]}-pad);val bottom=min(roi.rows(),row.maxOf {it[1]+it[3]}+pad)
-        return if(right-left<box.width*.42)fallback() else mem.keep(roi.submat(top,bottom,left,right))
-    }
-    // Expand for search context, then return only the field's own glyph row so
-    // adjacent printed labels never enter OCR. Null means no reliable crop.
-    private fun expandedCrop(image:Mat,box:Rect,guard:Rect,mem:Memory):Pair<Rect,Mat>? {
+    // Never cut inside a field: only extend the search window outward. Font
+    // strokes may be faint at either end, so glyph-level trimming is unsafe.
+    private fun expandedWindow(image:Mat,box:Rect,guard:Rect,mem:Memory):Pair<Rect,Mat>? {
         val margin=max(3,box.height*2/3)
-        val left=max(0,box.x-margin);val right=min(image.cols(),box.x+box.width+margin/2)
+        val left=max(0,box.x-margin)
+        val right=min(image.cols(),max(guard.x+guard.width,box.x+box.width)+margin/2)
         val top=max(0,guard.y);val bottom=min(image.rows(),guard.y+guard.height)
         if(right-left<max(8,box.width/2) || bottom-top<box.height/2)return null
-        val roi=mem.keep(image.submat(top,bottom,left,right))
-        val mask=mem.mat();CV.threshold(roi,mask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
-        val stats=mem.mat()
-        val count=CV.connectedComponentsWithStats(mask,mem.mat(),stats,mem.mat())
-        val minH=max(2,(box.height*.30f).toInt());val maxH=max(minH+1,(box.height*1.25f).toInt())
-        val minW=max(1,(box.height*.06f).toInt());val maxW=max(minW+1,(box.height*1.20f).toInt())
-        val parts=(1 until count).map { i->IntArray(5).also {stats.get(i,0,it)} }.filter {
-            val x=it[0];val w=it[2];val h=it[3];val area=it[4]
-            h in minH..maxH && w in minW..maxW && area>=h*.9 && x>0 && x+w<roi.cols()
-        }
-        val bx=box.x-left
-        val inside=parts.filter {it[0]<bx+box.width && it[0]+it[2]>bx}
-        if(inside.size<2)return null
-        val medH=inside.map {it[3]}.sorted()[inside.size/2]
-        val baseline=inside.map {it[1]+it[3]}.sorted()[inside.size/2]
-        val row=inside.filter {abs(it[1]+it[3]-baseline)<=medH*.24 && it[3]>=medH*.70}
-        if(row.size<2)return null
-        val pad=max(2,medH/7)
-        val x0=max(0,row.minOf {it[0]}-pad);val x1=min(roi.cols(),row.maxOf {it[0]+it[2]}+pad)
-        val y0=max(0,row.minOf {it[1]}-pad);val y1=min(roi.rows(),row.maxOf {it[1]+it[3]}+pad)
-        if(x1<=x0 || y1<=y0 || x1-x0<box.width*.42f || x1-x0>box.width+2*box.height)return null
-        val rect=Rect(left+x0,top+y0,x1-x0,y1-y0)
-        return rect to mem.keep(roi.submat(y0,y1,x0,x1))
+        val rect=Rect(left,top,right-left,bottom-top)
+        return rect to mem.keep(image.submat(rect))
     }
     private fun scan(src:Mat,still:Boolean,early:((String,String)->Unit)?=null):Reading? = Memory().use { m ->
         val profile=template
@@ -127,7 +81,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
             var clear=true
             val regions=mutableListOf<Pair<Rect,Rect>>()
             val inkMask=m.mat();CV.threshold(image,inkMask,0.0,255.0,CV.THRESH_BINARY_INV or CV.THRESH_OTSU)
-            fun protect(box:Rect):Mat {
+            fun protect(box:Rect):Pair<Rect,Mat> {
                 var x=box.x;var y=box.y;var right=x+box.width;var bottom=y+box.height
                 val mask=inkMask
                 val dx=max(2,box.height/3);val dy=max(2,box.height/8)
@@ -154,10 +108,10 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 val lap=m.mat();CV.Laplacian(result,lap,CvType.CV_32F)
                 val avg=m.keep(MatOfDouble());val dev=m.keep(MatOfDouble());Core.meanStdDev(lap,avg,dev)
                 if(dev.toArray()[0]<5.0)clear=false
-                return result
+                return corrected to result
             }
             val a=m.keep(image.submat(ma));val b=m.keep(image.submat(sb))
-            protect(ma);protect(sb)
+            val guardedA=protect(ma);val guardedB=protect(sb)
             val attempts=mutableListOf<Pair<String,Bitmap>>()
             fun runField(sn:Boolean,label:String,mat:Mat,scale:Double):Pair<String,Float>{
                 var input:Bitmap?=null
@@ -173,31 +127,26 @@ class Recognition(private val ctx:Context):AutoCloseable {
             val first=runField(false,"全框",a,1.35);val second=runField(true,"全框",b,1.35)
             early?.invoke(first.first,second.first)
             var safe=still && clear && tracked
-            fun checkField(sn:Boolean,box:Rect,field:Mat,one:Pair<String,Float>):Pair<String,Float> {
-                val guard=regions[if(sn)1 else 0].second
+            fun checkField(sn:Boolean,box:Rect,guarded:Pair<Rect,Mat>,one:Pair<String,Float>):Pair<String,Float> {
+                val guard=guarded.first
                 val edge=box.x-guard.x>max(2,box.height/18) ||
                     guard.x+guard.width-box.x-box.width>max(2,box.height/18)
                 if(!still && profile.matches(one.first,sn) && one.second>=.90f && !edge)return one
                 val frequent=still && learning.getInt("${profile.id}:$sn",0)>=2
-                val second=if(enhance){
-                    val enhanced=m.mat();CV.equalizeHist(field,enhanced)
-                    runField(sn,"增强",enhanced,1.5)
-                }else runField(sn,"主体",isolate(image,box,m),1.5)
+                // Confirm on an outward-expanded protection box, never an
+                // inward crop that could drop faint leading or trailing glyphs.
+                val second=runField(sn,"保护框",guarded.second,1.5)
                 val agree=doubleReadOk(one,second,profile,sn)
                 if(agree && !frequent && !edge && clear){
                     options.add(listOf(one.first));return one.first to minOf(one.second,second.second)
                 }
                 val reads=mutableListOf(one,second)
-                if(enhance)reads.add(runField(sn,"主体",isolate(image,box,m),1.5))
-                val crop=expandedCrop(image,box,guard,m)
-                if(crop!=null){
-                    val (rect,mat)=crop
-                    val tolerance=max(2,box.height/18)
-                    val changed=abs(rect.x-box.x)>tolerance || abs(rect.y-box.y)>tolerance ||
-                        abs(rect.x+rect.width-box.x-box.width)>tolerance ||
-                        abs(rect.y+rect.height-box.y-box.height)>tolerance
-                    if(changed)reads.add(runField(sn,"扩边裁",mat,1.5))
+                if(enhance){
+                    val enhanced=m.mat();CV.equalizeHist(guarded.second,enhanced)
+                    reads.add(runField(sn,"增强",enhanced,1.5))
                 }
+                val wider=expandedWindow(image,box,guard,m)
+                if(wider!=null)reads.add(runField(sn,"扩边",wider.second,1.5))
                 val order=ranked(reads,profile,sn)
                 val needThird=(edge || frequent) && reads.size<3
                 val accepted=if(needThird)null else consensus(reads,profile,sn)
@@ -205,7 +154,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 options.add(order.map {it.first})
                 return accepted?:order.firstOrNull()?:one
             }
-            val model=checkField(false,ma,a,first);val serial=checkField(true,sb,b,second)
+            val model=checkField(false,ma,guardedA,first);val serial=checkField(true,sb,guardedB,second)
             val ok=profile.matches(model.first,false) && profile.matches(serial.first,true)
             if(!still && !ok && profile.id!="default")clear=false
             if(still){

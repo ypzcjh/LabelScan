@@ -11,8 +11,8 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         minSdk = 26
         targetSdk = 34
-        versionCode = 353
-        versionName = "3.5.3"
+        versionCode = 354
+        versionName = "3.5.4"
     }
     val keyPath=System.getenv("LABELSCAN_KEYSTORE")
     val stableKey=!keyPath.isNullOrBlank() && listOf("LABELSCAN_STORE_PASSWORD","LABELSCAN_KEY_ALIAS","LABELSCAN_KEY_PASSWORD").all {!System.getenv(it).isNullOrBlank()}

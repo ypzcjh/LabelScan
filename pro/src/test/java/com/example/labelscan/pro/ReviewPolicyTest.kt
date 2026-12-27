@@ -51,6 +51,12 @@ class ReviewPolicyTest {
         assertEquals("DYC-JQ25",ranked(reads,t,false).first().first)
         assertEquals("DYC-JQ25",ranked(reads.reversed(),t,false).first().first)
     }
+    @Test fun trimmedReadCannotOutvoteCompleteRead(){
+        val full="C2438261226003" to .984f
+        val short="C2438261226" to .992f
+        assertNull(consensus(listOf(full,short,short),t,true))
+        assertEquals(full.first,consensus(listOf(full,full,short),t,true)?.first)
+    }
     @Test fun movementResetsClock(){
         val gate=HoldGate();assertEquals(400,gate.remaining(r,100,400));assertEquals(200,gate.remaining(r,300,400))
         val moved=r.copy(lines=FloatArray(24){.025f});assertEquals(400,gate.remaining(moved,500,400));assertEquals(0,gate.remaining(moved,900,400))

@@ -139,7 +139,7 @@ class MainActivity : ComponentActivity() {
                     Row(Modifier.fillMaxWidth().padding(top=12.dp),verticalAlignment=Alignment.CenterVertically){
                         Column(Modifier.weight(1f)) {
                             Text("增强识别（低光辅助）",fontSize=14.sp)
-                            Text(if(c.enhance)"已开启 · 高对比或反光时可能降低准确率" else "已关闭 · 原图 + 主体复核，扩边后先裁剪",fontSize=12.sp,color=dim)
+                            Text(if(c.enhance)"已开启 · 高对比或反光时可能降低准确率" else "已关闭 · 全框 + 保护框复核，异常才扩边不裁",fontSize=12.sp,color=dim)
                         }
                         Switch(checked=c.enhance,onCheckedChange={c.changeEnhance(it)},enabled=!c.busy)
                     }

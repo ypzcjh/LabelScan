@@ -43,7 +43,12 @@ fun consensus(input:List<Pair<String,Float>>,t:PlateTemplate,sn:Boolean):Pair<St
     val support=input.count { (raw,s)->s>=.93f && unlabeled(raw)==winner.key }
     val agrees=votes>=2 && high>=2 && score>=.93f &&
         (if(input.size>=4)votes+support>=3 else true)
-    val qualifies=agrees && (t.mode!=2 || Rules.fits(winner.key,if(sn)t.numbers else t.models,1))
+    // A trimmed read must never outvote a valid complete observation.
+    val shortened=groups.keys.any {value->
+        value.length in (winner.key.length+1)..(winner.key.length+3) &&
+            (value.startsWith(winner.key)||value.endsWith(winner.key))
+    }
+    val qualifies=agrees && !shortened && (t.mode!=2 || Rules.fits(winner.key,if(sn)t.numbers else t.models,1))
     return if(qualifies)winner.key to score else null
 }
 
