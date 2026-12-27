@@ -205,10 +205,22 @@ class Recognition(private val ctx:Context):AutoCloseable {
                 CV.findContours(mask,contours,m.mat(),CV.RETR_LIST,CV.CHAIN_APPROX_SIMPLE)
                 for(co in contours) {
                     if(CV.contourArea(co)<15000) continue
+                    val shapes=ArrayList<Array<Point>>()
                     val poly=m.keep(MatOfPoint2f(*co.toArray()));val q=m.keep(MatOfPoint2f())
                     CV.approxPolyDP(poly,q,.025*CV.arcLength(poly,true),true)
-                    if(q.total()!=4L || !CV.isContourConvex(m.keep(MatOfPoint(*q.toArray())))) continue
-                    val points=q.toArray();val first=points.indices.minBy { points[it].x+points[it].y }
+                    if(q.total()==4L && CV.isContourConvex(m.keep(MatOfPoint(*q.toArray())))) shapes.add(q.toArray())
+                    // Irregular corners or a fold in the photo can add vertices;
+                    // simplify the convex hull until it becomes a clean quad.
+                    if(shapes.isEmpty()){
+                        val hull=m.keep(MatOfPoint());CV.convexHull(co,hull)
+                        val hullLine=m.keep(MatOfPoint2f(*hull.toArray()));val perimeter=CV.arcLength(hullLine,true)
+                        for(eps in doubleArrayOf(.03,.04,.05,.06,.08,.10)){
+                            val hq=m.keep(MatOfPoint2f());CV.approxPolyDP(hullLine,hq,eps*perimeter,true)
+                            if(hq.total()==4L && CV.isContourConvex(m.keep(MatOfPoint(*hq.toArray())))){shapes.add(hq.toArray());break}
+                        }
+                    }
+                    for(points in shapes){
+                    val first=points.indices.minBy { points[it].x+points[it].y }
                     val dir=if(points[(first+1)%4].x>points[(first+3)%4].x) 1 else -1
                     val corners=Array(4){points[(first+it*dir+4)%4]}
                     val lengths=DoubleArray(4){ val a=corners[it];val b=corners[(it+1)%4];hypot(a.x-b.x,a.y-b.y) }
@@ -233,6 +245,7 @@ class Recognition(private val ctx:Context):AutoCloseable {
                     // Keep the best geometry even when thin table rules are weak;
                     // OCR and template validation decide whether it is usable.
                     if(profile.id=="default" && score>weak){ weak=score;weakCorners=corners }
+                    }
                 }
             } finally { contours.forEach { it.release() } }
             if(best>4.8) break
